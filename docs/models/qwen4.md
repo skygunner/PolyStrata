@@ -31,7 +31,9 @@ A half-written artifact from an interrupted run is rebuilt, never served. The co
 existing shared-settings file is merged — your keys are kept, only missing defaults are filled in.
 
 **Upgrading an existing pack.** From this branch, rebuild just `mtp-rt/` from your existing Q8_0 sidecar GGUF with
-`terminal/tools/mtp_qwen4_rt.py`. This reuses your trunk, expert pack and profile. The launcher can do this with
+`terminal/tools/mtp_qwen4_rt.py`. This reuses your trunk, expert pack and profile. The converter also takes the
+original UD-IQ4_XS first shard as a single source (Q5_K experts, 528 MiB instead of 816 MiB); the Q8_0 sidecar stays
+the default. The launcher can do this with
 `./qwen4-run.sh --build-only`, which also writes the run config. [Upgrade commands and checks](../QWEN4.md#upgrading-an-existing-install).
 
 If the model files are not on disk yet, use `./qwen4-run.sh --download` (about 32 GiB). Once running, the OpenAI-compatible
@@ -207,8 +209,8 @@ from the reference implementation: [QWEN4.md](../QWEN4.md).
   parity-gated; the kernel is still SM60-gated, so enabling it for sm_86 prefill is its own measurement.
 - **`--spec-min-p`.** Still `0.0`: the sweep's differences sit inside this box's run-to-run spread and need repeats
   per value. `--mtp-hnorm` is settled and now defaults to `stream`.
-- **An IQ4_NL drafter.** Not implemented: this conversion chain requires Q8_0, and neither an IQ4_NL sidecar nor the
-  Qwen4 MTP HF weights exist on the tested box. `--mtp-q4` (Q4_0 copies) is a different thing and costs VRAM here
+- **An IQ4_NL drafter.** Not implemented: the conversion chain takes the Q8_0 sidecar or the original first shard
+  (Q5_K experts), and neither an IQ4_NL sidecar nor the Qwen4 MTP HF weights exist on the tested box. `--mtp-q4` (Q4_0 copies) is a different thing and costs VRAM here
   (+566 MiB for 11 projections).
 - **Vision is not wired.** The model directory ships `mmproj-F16.gguf`; this adaptation is text-only.
 - **Concurrency and other cards are unmeasured.** Every number here is one request at a time on one RTX 3080 Ti;

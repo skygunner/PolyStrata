@@ -138,6 +138,11 @@ python terminal/tools/make_profile.py --no-base --n-layer 40 --n-expert 256 --ou
 # 4. the MTP sidecar as a drafter runtime (optional, but it is where the speed is).
 #    The sidecar's top-level token_embd/output are not copied: the drafter reads both from the trunk it is bound to.
 python terminal/tools/mtp_qwen4_rt.py --gguf "$M/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf" --out "$P/mtp-rt"
+
+# 4b. Or from the ORIGINAL first shard alone (single source, no sidecar): the blk.40 experts keep
+#     their stored Q5_K bytes (528 MiB vs the sidecar's 816 MiB); dense.bin is the same Q8_0 layout.
+python terminal/tools/mtp_qwen4_rt.py \
+    --gguf "$M/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf" --out "$P/mtp-rt-q5"
 ```
 
 Then:
@@ -182,6 +187,13 @@ saved; at the same config and prompt the automatic expert budget raised initial 
 
 To upgrade an existing pack, use the updated converter to rebuild only `mtp-rt/` from the Q8_0 sidecar GGUF (step 4
 above). Keep the trunk view, native pack and expert profile. The launcher can run this step for you.
+
+**Single-source Q5 draft.** The converter also accepts the original UD-IQ4_XS **first shard** as its only input (step
+4b): the blk.40 routed experts keep their stored Q5_K bytes (553,648,128 B, 528 MiB, against the Q8_0 sidecar's 816
+MiB), the nine attention/shared projections are requantized into the same Q8_0 `dense.bin` layout (70,335,488 B,
+byte-identical to the sidecar conversion), and the four indexer weights plus six BF16 hyper-connection matrices are
+carried over. Point `--mtp` at the new directory; nothing else in the run config changes. The Q8_0 sidecar remains the
+default source. Later shards and the trunk view carry no blk.40 and are refused with that reason.
 
 **1. This branch, with the new code already in place: `--build-only`.** No git sync is involved, so the branch needs no
 upstream and tracked local changes are left alone. Name your directories explicitly:
@@ -624,7 +636,7 @@ cd terminal
     tools.test_mtp_qwen4_rt tools.test_qwen4_run
 ```
 
-138 tests, 4 skipped (the skips need a tokenizer fixture that is not present).
+150 tests, 4 skipped (the skips need a tokenizer fixture that is not present).
 
 | Test | Checks |
 | --- | --- |
@@ -694,8 +706,8 @@ count in `qsa_prompt_attn_parity.cpp` (a NaN fails every later comparison silent
 - **`--spec-min-p`.** Still `0.0`: the sweep's differences sit inside this box's run-to-run spread and need repeats per
   value on a quiet box before the default changes (above). `--mtp-hnorm` is settled and now defaults to `stream`.
 - **An IQ4_NL drafter.** The community direction is a ~780 MiB IQ4_NL sidecar against this Q8_0 one's 2,194 MiB. It is
-  not implemented: this conversion chain requires Q8_0, and neither an IQ4_NL sidecar nor the Qwen4 MTP HF weights exist
-  on the tested box, so nothing here measures it. `--mtp-q4` is a different thing (Q4_0 copies of the Q8_0 projections)
+  not implemented: the conversion chain takes the Q8_0 sidecar or the original first shard (Q5_K experts), and neither
+  an IQ4_NL sidecar nor the Qwen4 MTP HF weights exist on the tested box, so nothing here measures it. `--mtp-q4` is a different thing (Q4_0 copies of the Q8_0 projections)
   and costs VRAM here rather than saving it (above).
 - **Vision is not wired.** The model directory ships `mmproj-F16.gguf`; this adaptation is text-only.
 - **Concurrency and other cards are unmeasured.** All numbers are one request at a time on one RTX 3080 Ti. Multi-slot

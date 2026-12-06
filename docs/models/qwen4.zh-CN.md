@@ -26,6 +26,7 @@ cd PolyStrata
 配置文件原子写入；已有的 shared settings 只补缺省值，不覆盖你自己设过的键。
 
 **升级已有 pack。** 在本分支运行 `terminal/tools/mtp_qwen4_rt.py`，从现有 Q8_0 sidecar GGUF 重建 `mtp-rt/` 即可。
+转换器也接受原始 UD-IQ4_XS 第一分片单源转换（Q5_K 专家，528 MiB 而非 816 MiB）；Q8_0 sidecar 仍是默认。
 沿用原有 trunk、专家 pack 和 profile。启动器也可以执行这步，运行 `./qwen4-run.sh --build-only`，它还会写入运行配置。
 [升级命令和核对步骤](../QWEN4.zh-CN.md#upgrading-an-existing-install)。
 模型文件还没下载的话用 `./qwen4-run.sh --download`（约 32 GiB）；只想检查机器是否满足条件用 `./qwen4-run.sh --check`。
@@ -172,7 +173,7 @@ Anthropic 接口的 `thinking.budget_tokens` 按官方档位映射：小于 2048
   限制，要在 sm_86 prefill 上启用需要单独实测。
 - **`--spec-min-p`。** 仍为 `0.0`：扫描差异落在本机重复运行的波动范围内，需要每个取值多次重复。`--mtp-hnorm` 已定，
   默认改为 `stream`。
-- **IQ4_NL 草稿层。** 未实现：本转换链要求 Q8_0，实测机器上也没有 IQ4_NL sidecar 或 Qwen4 MTP 的 HF 原始权重。
+- **IQ4_NL 草稿层。** 未实现：本转换链接受 Q8_0 sidecar 或原始第一分片（Q5_K 专家），实测机器上也没有 IQ4_NL sidecar 或 Qwen4 MTP 的 HF 原始权重。
   `--mtp-q4`（Q4_0 副本）是另一回事，在本机反而多占显存（11 个投影 +566 MiB）。
 - **图片能力未接入。** 模型目录里有 `mmproj-F16.gguf`，本次只做文字。
 - **并发和其他显卡没有实测。** 本页所有数字都是单请求、单张 RTX 3080 Ti；多并发、AMD/Intel、显存更大的卡需要另行实测后才能下结论。

@@ -123,6 +123,11 @@ python terminal/tools/make_profile.py --no-base --n-layer 40 --n-expert 256 --ou
 # 4. 把 MTP sidecar 转成草稿运行时（可选，但速度就来自这里）。
 #    sidecar 顶层的 token_embd/output 不会被复制：草稿模型从绑定的 trunk 读取这两者。
 python terminal/tools/mtp_qwen4_rt.py --gguf "$M/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf" --out "$P/mtp-rt"
+
+# 4b. 或者只用原始 UD-IQ4_XS 第一分片（单源，不需要 sidecar）：blk.40 专家保留存储的 Q5_K 字节
+#     （528 MiB，sidecar 为 816 MiB）；dense.bin 仍是同一套 Q8_0 布局。
+python terminal/tools/mtp_qwen4_rt.py \
+    --gguf "$M/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf" --out "$P/mtp-rt-q5"
 ```
 
 然后：
@@ -167,6 +172,12 @@ cmake --build build-q4lite --target strata -j"$(nproc)"
 
 升级已有 pack 时，用新版转换器从现有 Q8_0 sidecar GGUF 重建 `mtp-rt/` 即可（上面的第 4 步）。
 沿用原有 trunk 视图、native pack 和专家 profile。也可以交给启动器执行。
+
+**单源 Q5 草稿。**转换器也接受原始 UD-IQ4_XS **第一分片**作为唯一输入（第 4b 步）：blk.40 路由专家保留存储的
+Q5_K 字节（553,648,128 B，528 MiB，Q8_0 sidecar 为 816 MiB）；9 个注意力/shared 投影重新量化为同一套 Q8_0
+`dense.bin` 布局（70,335,488 B，与 sidecar 转换逐字节相同）；4 个 indexer 权重与 6 个 BF16 超连接矩阵原样保留。
+把 `--mtp` 指向新目录即可，运行配置其余部分不变。Q8_0 sidecar 仍是默认来源。后续分片与 trunk 视图不含
+blk.40，会被拒绝并给出该原因。
 
 **1. 本分支、新代码已就位：`--build-only`。**不涉及任何 git 同步，所以分支不需要 upstream，
 已跟踪文件的本地改动也原样保留。显式指名你的目录：
@@ -582,7 +593,7 @@ cd terminal
     tools.test_mtp_qwen4_rt tools.test_qwen4_run
 ```
 
-138 个测试，4 个跳过（跳过项需要不在场的分词器 fixture）。
+150 个测试，4 个跳过（跳过项需要不在场的分词器 fixture）。
 
 | 测试 | 检查内容 |
 | --- | --- |
@@ -591,7 +602,7 @@ cd terminal
 | `test_make_profile.py` | `--n-layer` 与不变的 48 层默认；完整 40 层 CLI 路径及其重读校验。 |
 | `test_qwen4_intake.py` | `pre="qwen4"` 集合能构建并探测（用例 A）；草稿模型报告对 Qwen4 指向 `tools/mtp_qwen4_rt.py`，对 Flash-Next 保留 `tools/mtp_pack.py`。 |
 | `test_iq_pack.py` | `native_experts.txt` 最后发布：中断的运行不留完成标记，续跑不依赖它，完整的旧 pack 能在之后中断的索引写入中幸存。 |
-| `test_mtp_qwen4_rt.py` | 四个草稿产物只在转换成功后发布，附带尺寸校验过的 `complete.json`；转换失败时保留已有数据文件，并清除完成记录。indexer 张量按其真实 kind、行数与逐字节精确的载荷转换；`--plus-one-norms` 覆盖 indexer norm；没有 indexer 的旧 sidecar 仍能转换，且不携带任何此类张量；完成记录在两种情形下都如实写明 indexer 是否存在。trunk 的 `token_embd.weight` 与 `output.weight` 不被复制进运行时，二进制 blob 以最后一个参与计算的张量结尾，检查全部保留张量的顺序，并抽取载荷逐字节核对，路由专家不受影响，完成记录在有无 indexer 两种情形下都标明已去重的布局。 |
+| `test_mtp_qwen4_rt.py` | 四个草稿产物只在转换成功后发布，附带尺寸校验过的 `complete.json`；转换失败时保留已有数据文件，并清除完成记录。indexer 张量按其真实 kind、行数与逐字节精确的载荷转换；`--plus-one-norms` 覆盖 indexer norm；没有 indexer 的旧 sidecar 仍能转换，且不携带任何此类张量；完成记录在两种情形下都如实写明 indexer 是否存在。trunk 的 `token_embd.weight` 与 `output.weight` 不被复制进运行时，二进制 blob 以最后一个参与计算的张量结尾，检查全部保留张量的顺序，并抽取载荷逐字节核对，路由专家不受影响，完成记录在有无 indexer 两种情形下都标明已去重的布局。原始第一分片可单源转换：Q5_K 专家逐字节保留、dense 与 sidecar 路径同一套 Q8_0 布局、indexer 与 BF16 超连接矩阵原样保留；后续分片、trunk 视图与不支持的专家类型都会被拒绝并给出具体原因。 |
 | `test_qwen4_run.py` | 启动器，用假硬件与工具离线运行：`--check` 什么都不改，空闲显存不足与端口被占在准备之前被拒绝，构建使用检测到的架构与完整 requirements，不完整的 pack/草稿模型被重建，完成记录缺少 `indexer` 字段时重转草稿运行时而当前记录被复用，shared settings 合并不丢用户键。对着临时本地 bare 远端：跨越完成条件变更的 `--update` 快进后把本次运行交给目标提交的 runner，由它重转旧运行时并且只询问一次重启；无可快进时 `--update` 沿用当前判定、不做交接；没有配置 upstream 且已跟踪文件有本地改动时，`--build-only` 仍能迁移 schema-1 运行时，trunk/pack/profile 不被重建，再跑一次五个草稿文件都不重写。拒绝提示（无 upstream、脏树）指向 `--build-only`，而不是要求 stash。 |
 
 服务侧改动有自己的回归测试——`serve.test_effort_paths` 与 `serve.test_model_card_sampling`
@@ -647,7 +658,7 @@ effort 方言把客户端的 `medium` 映射为 `high`（模板本身没有 `med
 - **`--spec-min-p`。**仍为 `0.0`：扫描差异落在本机重复运行波动范围内，改默认值前需要在无争用的机器上
   对每个取值多次重复（见上文）。`--mtp-hnorm` 已定，现在默认 `stream`。
 - **IQ4_NL 草稿模型。**社区方向是 ~780 MiB 的 IQ4_NL sidecar，对比这份 Q8_0 的 2,194 MiB。尚未实现：
-  本转换链要求 Q8_0，而且实测机器上既没有 IQ4_NL sidecar 也没有 Qwen4 MTP 的 HF 权重，所以这里没有任何对它的测量。
+  本转换链接受 Q8_0 sidecar 或原始第一分片（Q5_K 专家），而且实测机器上既没有 IQ4_NL sidecar 也没有 Qwen4 MTP 的 HF 权重，所以这里没有任何对它的测量。
   `--mtp-q4` 是另一回事（Q8_0 投影的 Q4_0 副本），在这里花费显存而不是节省（见上文）。
 - **视觉没有接入。**模型目录附带 `mmproj-F16.gguf`；本适配只做文本。
 - **并发与其他卡没有实测。**所有数字都是一张 RTX 3080 Ti 上单请求串行。多槽位批处理、AMD/Intel 路径
