@@ -207,15 +207,23 @@ from pathlib import Path
 rt, src = Path(sys.argv[1]), Path(sys.argv[2])
 try:
     m = json.loads((rt / "complete.json").read_text(encoding="utf-8"))
-    assert m["schema"] == 1
-    assert m["source"]["name"] == src.name and m["source"]["size"] == src.stat().st_size
-    # A record without the indexer marker was written before the drafter's QSA selection existed. Its artifact sizes
-    # are self-consistent, so only the missing marker reveals it: reconvert instead of serving dense attention.
-    assert "indexer" in m
-    for name in ("dense.bin", "dense.txt", "experts.bin", "experts.txt"):
-        assert m["artifacts"][name] == (rt / name).stat().st_size
+    checks = [
+        m.get("schema") == 2,
+        m.get("source", {}).get("name") == src.name,
+        m.get("source", {}).get("size") == src.stat().st_size,
+        # A record without the indexer marker was written before the drafter's QSA selection existed. Its artifact sizes
+        # are self-consistent, so only the missing marker reveals it: reconvert instead of serving dense attention.
+        "indexer" in m,
+        # A schema-1 runtime still carries the trunk's embedding and head: ~1 GiB of VRAM the engine never reads. Its
+        # sizes are self-consistent too, so only the version and this marker reveal it: reconvert, do not serve it.
+        m.get("trunk_vocab") is True,
+    ]
+    checks += [m.get("artifacts", {}).get(name) == (rt / name).stat().st_size
+               for name in ("dense.bin", "dense.txt", "experts.bin", "experts.txt")]
 except Exception:
     sys.exit(1)
+# Explicit checks, not assert: PYTHONOPTIMIZE=1 strips asserts, which would accept any parsable completion record.
+sys.exit(0 if all(checks) else 1)
 PY
 }
 

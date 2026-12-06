@@ -133,18 +133,35 @@ class LauncherTests(unittest.TestCase):
                     "expert-profile.bin", "tokenizer/vocab.json", "tokenizer/chat_template.jinja"):
             put(self.pack / rel)
 
-    def complete_mtp(self):
+    def mtp_record(self, **overrides):
         rt = self.pack / "mtp-rt"
-        sizes = {}
+        record = {
+            "schema": 2,
+            "source": {"name": Path(MTP).name, "size": (self.model / MTP).stat().st_size},
+            "artifacts": {name: (rt / name).stat().st_size for name in ARTIFACTS},
+            "indexer": True,
+            "trunk_vocab": True,
+        }
+        record.update(overrides)
+        return record
+
+    def write_record(self, record):
+        put(self.pack / "mtp-rt/complete.json", json.dumps(record).encode())
+
+    def complete_mtp(self, **overrides):
+        rt = self.pack / "mtp-rt"
         for name in ARTIFACTS:
             put(rt / name)
-            sizes[name] = (rt / name).stat().st_size
-        put(rt / "complete.json", json.dumps({
-            "schema": 1,
-            "source": {"name": Path(MTP).name, "size": (self.model / MTP).stat().st_size},
-            "artifacts": sizes,
-            "indexer": True,
-        }).encode())
+        self.write_record(self.mtp_record(**overrides))
+
+    def legacy_mtp(self):
+        """A runtime converted before the dedup: schema 1, no trunk_vocab marker, sizes self-consistent."""
+        rt = self.pack / "mtp-rt"
+        for name in ARTIFACTS:
+            put(rt / name)
+        record = self.mtp_record(schema=1)
+        del record["trunk_vocab"]
+        self.write_record(record)
 
     def prepare_all(self):
         self.sources()
@@ -225,6 +242,74 @@ class LauncherTests(unittest.TestCase):
         self.prepare_all()
         executable(self.root / "build-q4lite/strata", "#!/usr/bin/env bash\nexit 0\n")
         result = self.run_script("--build-only")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        logged = self.tool_log.read_text() if self.tool_log.exists() else ""
+        self.assertNotIn("mtp_qwen4_rt.py", logged)
+
+    def test_mtp_runtime_carrying_the_trunk_vocab_is_rebuilt(self):
+        # A schema-1 runtime duplicates the trunk's embedding and head: ~1 GiB of VRAM the engine never reads. Its
+        # four artifact sizes match its own record, so only the version and the marker reveal the old layout.
+        self.prepare_all()
+        self.legacy_mtp()
+        executable(self.root / "build-q4lite/strata", "#!/usr/bin/env bash\nexit 0\n")
+        result = self.run_script("--build-only")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("mtp_qwen4_rt.py", self.tool_log.read_text())
+
+    def test_mtp_runtime_without_the_trunk_vocab_marker_is_rebuilt(self):
+        self.prepare_all()
+        record = self.mtp_record()
+        del record["trunk_vocab"]
+        self.write_record(record)
+        executable(self.root / "build-q4lite/strata", "#!/usr/bin/env bash\nexit 0\n")
+        result = self.run_script("--build-only")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("mtp_qwen4_rt.py", self.tool_log.read_text())
+
+    def test_completion_checks_survive_python_optimize(self):
+        # PYTHONOPTIMIZE=1 strips assert statements. Checks written as asserts would silently accept any parsable
+        # completion record, and the launcher would serve a stale or half-written runtime.
+        self.prepare_all()
+        executable(self.root / "build-q4lite/strata", "#!/usr/bin/env bash\nexit 0\n")
+        src_size = (self.model / MTP).stat().st_size
+        bad_source = self.mtp_record(source={"name": Path(MTP).name, "size": src_size + 1})
+        bad_name = self.mtp_record(source={"name": "someone-elses.gguf", "size": src_size})
+        bad_size = self.mtp_record()
+        bad_size["artifacts"]["dense.bin"] += 1
+        no_indexer = self.mtp_record()
+        del no_indexer["indexer"]
+        no_marker = self.mtp_record()
+        del no_marker["trunk_vocab"]
+        legacy = self.mtp_record(schema=1)
+        del legacy["trunk_vocab"]
+        cases = {
+            "schema-1-carrying-the-trunk-vocab": legacy,
+            "missing-indexer-marker": no_indexer,
+            "missing-trunk-vocab-marker": no_marker,
+            "wrong-source-size": bad_source,
+            "wrong-source-name": bad_name,
+            "wrong-artifact-size": bad_size,
+            "unknown-schema": self.mtp_record(schema=3),
+        }
+        for label, record in cases.items():
+            with self.subTest(label):
+                self.write_record(record)
+                self.tool_log.unlink(missing_ok=True)
+                result = self.run_script("--build-only", PYTHONOPTIMIZE="1")
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn("mtp_qwen4_rt.py", self.tool_log.read_text())
+        with self.subTest("unparsable-record"):
+            put(self.pack / "mtp-rt/complete.json", b"{not json")
+            self.tool_log.unlink(missing_ok=True)
+            result = self.run_script("--build-only", PYTHONOPTIMIZE="1")
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertIn("mtp_qwen4_rt.py", self.tool_log.read_text())
+
+    def test_a_complete_runtime_is_reused_under_python_optimize(self):
+        # The counterpart: -O must not degrade the check into "always reconvert".
+        self.prepare_all()
+        executable(self.root / "build-q4lite/strata", "#!/usr/bin/env bash\nexit 0\n")
+        result = self.run_script("--build-only", PYTHONOPTIMIZE="1")
         self.assertEqual(result.returncode, 0, result.stdout)
         logged = self.tool_log.read_text() if self.tool_log.exists() else ""
         self.assertNotIn("mtp_qwen4_rt.py", logged)
