@@ -120,7 +120,8 @@ drafter from an interrupted run is rebuilt, not served.
 The run config is written atomically (temporary file, then rename), and an existing `*.shared-settings.json` is merged:
 your keys are kept, only missing defaults are filled in.
 
-Four steps, then run. `M` is the model directory and `P` the pack directory.
+Four steps, then run. `M` is the model directory and `P` the pack directory. Step 1 creates its output directory, so the
+first command works in a fresh model directory.
 
 ```sh
 # 1. the 40-layer trunk view (keeps the quantized bytes; ~20 GB, needs room beside the original)
@@ -171,6 +172,110 @@ cmake --build build-q4lite --target strata -j"$(nproc)"
 ```
 
 (`86-real;86-virtual` is the tested RTX 3080 Ti; `qwen4-run.sh` derives the architecture from the GPU instead.)
+
+### Upgrading an existing install
+
+A drafter runtime prepared before the deduplication carries `token_embd.weight` and `output.weight` in `dense.bin`. The
+loader never reads those copies — it takes the embedding and head from the trunk weight table it is bound to — so they
+are only VRAM. Measured on the UD-IQ4_XS sidecar: `dense.bin` went from 1,151,024,128 to 70,335,488 bytes, 1,030.625 MiB
+saved; at the same config and prompt the automatic expert budget raised initial residency from 3,307 to 3,941 (3,089 →
+3,723 after KV growth), 634 more experts. The rest of the drafter keeps its bytes.
+
+Only the drafter runtime changes. The trunk view, the native pack, the expert profile and the published GGUF files are
+used as they are; nothing else is rebuilt and the main model is not copied again. Pick the entry that matches your
+checkout — all three end at the same check.
+
+**1. This branch, with the new code already in place: `--build-only`.** No git sync is involved, so the branch needs no
+upstream and tracked local changes are left alone. Name your directories explicitly:
+
+```sh
+QWEN4_MODEL_DIR=/path/to/models/Qwen4-35B-A3B-GGUF \
+QWEN4_PACK_DIR=/path/to/packs/qwen4-35b-ud-iq4_xs-trunk40 \
+    ./qwen4-run.sh --build-only
+```
+
+It prepares whatever is missing and exits without starting a server. With a complete engine, trunk view, pack and
+profile, the only work left is reconverting the old `mtp-rt`. **This entry also writes the run config and fills missing
+defaults into the sibling `*.shared-settings.json`** (your existing keys are kept). If you want your run config
+untouched, use entry 3 instead.
+
+**2. A clean checkout that tracks your own remote: `--update`.** It fast-forwards this branch to its configured upstream
+and then **hands the rest of the run to the target commit's runner**, so the artifacts are judged by the new completion
+rules rather than the ones the old copy computed before the merge. The handoff is one `exec`: no second fetch, no
+recursion, and exactly one start/restart question. `n`, EOF or anything but an explicit `y` leaves the service alone.
+`--check` never syncs. A detached HEAD, a branch with no upstream, tracked local changes, or a history that cannot
+fast-forward are each refused with their own message; nothing is stashed and no branch is switched.
+
+```sh
+./qwen4-run.sh --update
+```
+
+**A published old script cannot be fixed retroactively by a new commit.** If your checkout's `qwen4-run.sh` predates the
+handoff, an `--update` that fast-forwards across this change keeps the old copy's verdict for that run. The reliable way
+across this version is two steps — fast-forward the checkout yourself, then let the new runner prepare the files:
+
+```sh
+git fetch <your-remote> && git merge --ff-only <your-remote>/<your-branch>
+./qwen4-run.sh --build-only
+```
+
+If you already ran an old `--update`, check the manifest (below); a record still at schema 1 needs exactly the same
+`--build-only` step. This is not a way to pull this fork's implementation from the real upstream main.
+
+**3. A manual install, the candidate branch, or a run config you want to keep as it is.** Run the converter yourself,
+from the repository root, with the venv that has `terminal/requirements.txt` installed. `M` is the model directory
+holding `MTP/` and `UD-IQ4_XS/`; `P` is the pack directory holding `mtp-rt/`:
+
+```sh
+terminal/.venv/bin/python terminal/tools/mtp_qwen4_rt.py \
+    --gguf "$M/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf" --out "$P/mtp-rt"
+```
+
+Nothing else is touched: no config is written and no service is started or stopped.
+
+**Check the result before starting the engine** (all three entries):
+
+```sh
+terminal/.venv/bin/python - "$P/mtp-rt" <<'PY'
+import json, sys
+from pathlib import Path
+rt = Path(sys.argv[1])
+m = json.loads((rt / "complete.json").read_text(encoding="utf-8"))
+print("schema", m["schema"], "| trunk_vocab", m.get("trunk_vocab"), "| indexer", m.get("indexer"))
+for name, size in m["artifacts"].items():
+    actual = (rt / name).stat().st_size
+    print(f"{name}: record {size} B, on disk {actual} B, {'ok' if size == actual else 'MISMATCH'}")
+names = [line.split()[0] for line in (rt / "dense.txt").read_text(encoding="utf-8").splitlines() if line.split()]
+print("top-level vocab tensors:", [n for n in names if n in ("token_embd.weight", "output.weight")] or "none")
+PY
+```
+
+`schema` must be **2** and `trunk_vocab` **true**, all four sizes must match the record, and `dense.txt` must list no
+top-level `token_embd.weight` or `output.weight`. `indexer` depends on the source sidecar's vintage: the published Q8_0
+file carries the four `blk.40.indexer.*` tensors and converts to `true`, an older sidecar without them converts to
+`false` and the drafter keeps its dense attention. Both are valid records — the field states what the source carried.
+The launcher's own reuse test additionally requires the `indexer` key to be present and the record's source name and
+size to match the sidecar on disk.
+
+**To keep the old runtime for an A/B**, write the new one beside it instead of over it, and change only `--mtp` in a
+separate test config:
+
+```sh
+terminal/.venv/bin/python terminal/tools/mtp_qwen4_rt.py \
+    --gguf "$M/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf" --out "$P/mtp-rt-dedup"
+# in a copy of your run config: "--mtp", "$P/mtp-rt"  ->  "$P/mtp-rt-dedup"
+```
+
+The original directory and the original config are the way back to the baseline. Do not copy the main model.
+
+**Retrying a failed conversion.** The tool removes the old `complete.json` before it starts, converts into a temporary
+directory beside the output, and publishes the four artifacts and the record by rename only after the conversion
+succeeds. A failed run therefore leaves **no completion record** — the old `complete.json` is not kept — so the
+directory is not a complete set even where the previous four files survive. Re-run the same command to publish a
+complete set, and never start the engine on a directory without its record.
+
+**A running engine keeps the weights it loaded.** Replacing the files does not change a live instance; it reads the new
+runtime the next time you load it.
 
 ## Serving it
 
@@ -349,8 +454,18 @@ because the cached prefix does most of the prompt work.
 **What the MTP layer costs.** With the deduplicated runtime it takes **907 MiB** of VRAM (816 experts, 67 dense),
 against **1,938 MiB** before the trunk's embedding and head were dropped from it — 1,030.6 MiB the engine never read.
 Measured at default auto residency on one RTX 3080 Ti (131,072 context, `--kv-grow`, 512 MiB reserve), the freed VRAM
-raises the initial resident expert count from **3,307 to 3,941** of 10,240. The speedup is what is left after paying
-that: on a card where every expert already fits, the trade is different.
+raises the initial resident expert count from **3,307 to 3,941** of 10,240, and after KV growth on a long prompt from
+3,089 to 3,723 — 634 more experts at both stages. The speedup is what is left after paying that: on a card where every
+expert already fits, the trade is different.
+
+**What was compared, and how.** `dense.bin` went from 1,151,024,128 bytes (32 tensors) to 70,335,488 bytes (30): the
+new blob is exactly the old one's prefix, and the two removed entries are the top-level `token_embd.weight` and
+`output.weight`, 540,344,320 bytes each. `experts.bin` and `experts.txt` are byte-identical, same SHA-256. The unit
+tests check the order of the 30 retained entries and spot-check payloads; the 30/30 payload equality, every attribute
+and the whole dense prefix come from comparing the two real artifacts, not from the unit tests. Two rounds per
+configuration on that box observed average short-answer decode 158.55 → 166.90 tok/s and long-prompt decode
+180.95 → 191.10 tok/s (+5.27%, +5.61%). The two arms' texts were not fully identical, so this stays a local observation
+on that workload rather than a published gain, and no default changed because of it.
 
 ### The MTP drafter's indexer (MTP QSA)
 
@@ -488,7 +603,13 @@ regression test asserts the flag directly and adds a case that distinguishes the
 - **Greedy text is not bit-stable across speculation widths.** With `--spec` the verify window computes several
   positions in one pass, which changes reduction order; near-tie argmaxes then break differently. Two runs of the same
   prompt diverged at token 52 and both continued as coherent prose. Use `--spec-follow` to compare settings on one
-  text, and `--window-hashes` with `--adapt-every 0` to compare two builds' arithmetic.
+  text, and `--window-hashes` with `--adapt-every 0` to compare two builds' arithmetic. **When comparing
+  `--window-hashes`, fix the expert layout and the CPU/GPU split first, run a same-runtime repeat as the control, then
+  align the windows by position and width.** The auto-detected PCIe fraction and the prefill CPU share both move
+  between runs, and comparing rows by index then reports differences that are not arithmetic. With `--expert-cache 3307
+  --adapt-every 0 --pcie-frac 0.55` and `STRATA_PREFILL_CPU_SHARE=0`, four serial runs old/new/new/old on one RTX 3080 Ti
+  each reported MTP 58/70 and 71 windows, and the four complete window files were byte-identical. The flag is a
+  fine-grained diagnostic for a controlled configuration, not a general equality test.
 - The in-file MTP block and the sidecar are the same weights. Loading the sidecar (`--mtp`) is what enables drafting;
   the trunk view deliberately does not carry `blk.40`.
 - **The drafter's indexer is implemented; one snapshot corner stays approximate.** A borrowed prefix ends inside an
@@ -504,17 +625,17 @@ cd terminal
     tools.test_mtp_qwen4_rt tools.test_qwen4_run
 ```
 
-134 tests, 4 skipped (the skips need a tokenizer fixture that is not present).
+138 tests, 4 skipped (the skips need a tokenizer fixture that is not present).
 
 | Test | Checks |
 | --- | --- |
-| `test_qwen4_split_gguf.py` | The metadata truncation and F32 bytes; **Q8_0 block bytes survive the split unchanged**; a row count that does not match the metadata is refused; a failed or interrupted write keeps the previous output and leaves no temporary file. |
+| `test_qwen4_split_gguf.py` | The metadata truncation and F32 bytes; **Q8_0 block bytes survive the split unchanged**; a row count that does not match the metadata is refused; a failed or interrupted write keeps the previous output and leaves no temporary file; a first install into a directory that does not exist yet creates it — nested parents included — before any temporary file is written, so the first quick-start command works in a fresh model directory. |
 | `test_strata_tokenizer.py` | `qwen4` is the `qwen35` rule with `ignore_merges`, including a case that separates the two rules; the English oracle; a real GGUF → `extract()` → `from_dir()` round trip with an empty merge set, CJK whole words, combining marks, emoji and control characters. |
 | `test_make_profile.py` | `--n-layer` and the unchanged 48-layer default; the full 40-layer CLI path with its re-read verification. |
 | `test_qwen4_intake.py` | A `pre="qwen4"` set builds and probes (case A); the drafter report points at `tools/mtp_qwen4_rt.py` for Qwen4 and keeps `tools/mtp_pack.py` for Flash-Next. |
 | `test_iq_pack.py` | `native_experts.txt` is published last: an interrupted run leaves no completion marker, a resume does not depend on it, and a complete old pack survives a later interrupted index write. |
 | `test_mtp_qwen4_rt.py` | The four drafter artifacts are published only after a successful conversion, with a size-checked `complete.json`; a failed run keeps the previous set. The indexer tensors convert with their real kinds, rows and byte-exact payloads; `--plus-one-norms` reaches the indexer norms; an older sidecar without an indexer still converts and carries none of those tensors; the completion record reports the indexer's presence in both directions. The trunk's `token_embd.weight` and `output.weight` are not copied into the runtime, the blob ends with the last computed tensor, every retained tensor keeps its place and byte-exact payload, the routed experts are untouched, and the completion record marks the deduplicated layout with and without an indexer. |
-| `test_qwen4_run.py` | The launcher, offline with fake hardware and tools: `--check` changes nothing, free VRAM and a busy port are refused before preparation, the build uses the detected architecture and the full requirements, incomplete packs/drafters are rebuilt, a drafter record predating the indexer is reconverted while a current one is reused, and shared settings are merged without losing user keys. |
+| `test_qwen4_run.py` | The launcher, offline with fake hardware and tools: `--check` changes nothing, free VRAM and a busy port are refused before preparation, the build uses the detected architecture and the full requirements, incomplete packs/drafters are rebuilt, a drafter record predating the indexer is reconverted while a current one is reused, and shared settings are merged without losing user keys. Against a temporary local bare remote: an `--update` that fast-forwards across a change of completion rules hands the run to the target commit's runner, which reconverts the stale runtime and asks about a restart exactly once; an `--update` with nothing to move keeps the current verdicts and does not hand off; `--build-only` migrates a schema-1 runtime with no upstream configured and tracked local changes present, leaves the trunk/pack/profile alone, and a second run rewrites none of the five drafter files. The refusals (no upstream, tracked dirty tree) point at `--build-only` instead of asking for a stash. |
 
 The serving changes have their own regressions — `serve.test_effort_paths` and `serve.test_model_card_sampling`
 (34 tests: the Qwen4 effort dialect on all three API paths, config/shared/settings, and the Qwen4+MTP model-card

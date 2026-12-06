@@ -99,10 +99,16 @@ Decode：本分支在这些请求上测得 147.4–178.9 tok/s（逐请求接受
 - 在 strata 路径上做 prefill 分担消融（及 poly 上的等价实验），可检验对 prefill 差距的静态分析归因。
 - 上游进行中的工作（#440 的 PLE 读取器、BasinKV 配置）落地后应重测；上面的数字是 `df2c3ff30` 处的快照，不是移动靶。
 
+## 维护方向
+
+`qwen4-35b-dev` 仍是本 fork 自己的高性能路线，并按此维护；上面的数字是一次快照，不是跟随上游的承诺。
+上游的其他改进可以在值得其代价时有选择地吸收，把上游 Qwen4 路线做成可选后端也值得研究。
+本轮这些都没有做：不合并上游、不实现路线选择参数、不设定定期同步任务。任何性能表述都带上其硬件、配置与负载。
+
 ## 参考
 
 - [QWEN4.md](QWEN4.md)——本分支的适配、转换链与速度测量。
-- [PR #430](https://github.com/simplexai-labs/PolyStrata/pull/430)——本分支的提交。
+- [PR #430](https://github.com/simplexai-labs/PolyStrata/pull/430)——本分支的提交（已关闭）。
 - [#440](https://github.com/simplexai-labs/PolyStrata/pull/440)——上游 PLE O_DIRECT 读取器（open）。
 - [Niko1221/Strata#7774](https://github.com/Niko1221/Strata/pull/7774)——本分支转换工具所遵循的参考实现。
 - `df2c3ff30` 处的上游源码：`engine/src/poly/qwen4.cpp`（内嵌 MTP、融合张量、indexer）、`engine/src/poly/engine.cpp`（窗口默认解析）、`terminal/setup.py`（`QWEN4_FAMILIES`）、`terminal/serve/server.py`（`mtp_greedy`，#3354）。

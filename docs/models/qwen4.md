@@ -30,6 +30,14 @@ second copy of either; a schema-1 record, or one without that marker, predates t
 A half-written artifact from an interrupted run is rebuilt, never served. The config is written atomically, and an
 existing shared-settings file is merged — your keys are kept, only missing defaults are filled in.
 
+**Upgrading an install made before the deduplication.** Only the drafter runtime changes. `./qwen4-run.sh --build-only`
+reconverts it and leaves the trunk view, pack and profile alone; it needs no upstream and no git sync, and it also
+writes the run config and fills missing shared-settings defaults. A clean checkout that tracks your own remote can use
+`--update`, which fast-forwards and then hands the run to the target commit's runner so the artifacts are judged by the
+new rules. To keep your run config exactly as it is, run `terminal/tools/mtp_qwen4_rt.py` yourself. The three commands,
+the check to run afterwards and an A/B layout that keeps the old runtime:
+[the technical page](../QWEN4.md#upgrading-an-existing-install).
+
 If the model files are not on disk yet, use `./qwen4-run.sh --download` (about 32 GiB). Once running, the OpenAI-compatible
 API is at `http://127.0.0.1:8080/v1` and the monitoring panel at `http://127.0.0.1:8080/`.
 

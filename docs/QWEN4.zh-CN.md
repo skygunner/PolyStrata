@@ -85,6 +85,7 @@ Unsloth 的 [Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GG
 `tools/iq_pack.py` 拒绝仍带融合名字的文件并指向拆分器，所以绝不可能意外地用未拆分分片构建 pack。
 
 ## 快速开始
+<a id="quick-start"></a>
 
 **一条命令，在全新克隆上：**`./qwen4-run.sh` 检查机器、按需构建引擎、幂等地准备四个产物、
 写入运行配置并启动服务。Unsloth 文件还不在磁盘上时用 `./qwen4-run.sh --download`（约需下载 32 GiB），
@@ -103,7 +104,8 @@ indexer。缺这个字段的记录早于 indexer，会被重转：它的尺寸�
 即 1,030.6 MiB 引擎根本不会读取的显存。中断运行留下的半成品 pack 或草稿模型会被重建，而不是被拿去服务。运行配置原子写入（先临时文件，再改名），已有的 `*.shared-settings.json`
 会被合并：保留你的键，只填补缺失的默认值。
 
-四个步骤，然后运行。`M` 是模型目录，`P` 是 pack 目录。
+四个步骤，然后运行。`M` 是模型目录，`P` 是 pack 目录。第 1 步会自行创建输出目录，
+所以在全新的模型目录里第一条命令就能跑。
 
 ```sh
 # 1. 40 层 trunk 视图（保留量化字节；~20 GB，需要在原文件旁留出空间）
@@ -154,6 +156,103 @@ cmake --build build-q4lite --target strata -j"$(nproc)"
 ```
 
 （`86-real;86-virtual` 是实测的 RTX 3080 Ti；`qwen4-run.sh` 则从 GPU 推导架构。）
+
+### 升级已有安装
+<a id="upgrading-an-existing-install"></a>
+
+本次去重之前准备的草稿运行时，在 `dense.bin` 里带着 `token_embd.weight` 与 `output.weight`。加载器从不读这两份副本——
+它通过绑定的主模型权重表取 embedding 与 head——所以它们只是显存。在 UD-IQ4_XS sidecar 上实测：`dense.bin` 从
+1,151,024,128 字节降到 70,335,488 字节，省 1,030.625 MiB；同一配置同一提示词下自动专家预算把初始驻留从 3,307 提到
+3,941（KV 增长后 3,089 → 3,723），即多 634 个专家。草稿模型其余部分保持原有字节。
+
+只有草稿运行时需要变。trunk 视图、native pack、专家 profile 与出版的 GGUF 文件都原样可用，其余不必重建，
+主模型也不用再复制一份。按你的检出情况选一个入口——三条路径最后都做同一个核对。
+
+**1. 本分支、新代码已就位：`--build-only`。**不涉及任何 git 同步，所以分支不需要 upstream，
+已跟踪文件的本地改动也原样保留。显式指名你的目录：
+
+```sh
+QWEN4_MODEL_DIR=/path/to/models/Qwen4-35B-A3B-GGUF \
+QWEN4_PACK_DIR=/path/to/packs/qwen4-35b-ud-iq4_xs-trunk40 \
+    ./qwen4-run.sh --build-only
+```
+
+它准备缺失的产物然后退出，不启动服务。引擎、trunk 视图、pack 与 profile 都完整时，剩下的工作只有重转旧的 `mtp-rt`。
+**这个入口还会写入运行配置，并给旁边的 `*.shared-settings.json` 填补缺失的默认值**（保留你已有的键）。
+想原样保留自己的运行配置，请改用入口 3。
+
+**2. 跟踪自己远端的干净检出：`--update`。**它把本分支快进到其配置的 upstream，然后**把本次运行的剩余部分交给
+目标提交里的 runner**，于是产物按新的完成条件判定，而不是沿用合并前旧副本算出的结论。交接是一次 `exec`：
+没有第二次 fetch、没有递归，启动/重启只询问一次。`n`、EOF 或除明确 `y` 以外的任何输入都不动服务。
+`--check` 从不同步。detached HEAD、没有 upstream 的分支、已跟踪文件有本地改动、无法快进的历史，
+各自给出准确的拒绝提示；不会自动 stash，也不会切分支。
+
+```sh
+./qwen4-run.sh --update
+```
+
+**已发布的旧脚本无法被新提交追溯修复。**如果你检出里的 `qwen4-run.sh` 早于这次交接改动，
+那么跨越本版本的一次 `--update` 在该次运行中仍沿用旧副本的判定。跨这个版本的稳妥做法是两步——
+自己先把检出快进，再让新版 runner 准备文件：
+
+```sh
+git fetch <你的远端> && git merge --ff-only <你的远端>/<你的分支>
+./qwen4-run.sh --build-only
+```
+
+若已经跑过旧版 `--update`，按下面的办法查 manifest；仍是 schema 1 的记录，补做同一条 `--build-only` 即可。
+这不是从真正上游 main 拉取本 fork 实现的办法。
+
+**3. 手工安装、候选分支，或想原样保留运行配置。**自己跑转换器，在仓库根目录执行，
+用装好 `terminal/requirements.txt` 的那个 venv。`M` 是放着 `MTP/` 与 `UD-IQ4_XS/` 的模型目录，
+`P` 是放着 `mtp-rt/` 的 pack 目录：
+
+```sh
+terminal/.venv/bin/python terminal/tools/mtp_qwen4_rt.py \
+    --gguf "$M/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf" --out "$P/mtp-rt"
+```
+
+其余一概不动：不写配置，不启动也不停止服务。
+
+**启动引擎前先核对结果**（三条入口都一样）：
+
+```sh
+terminal/.venv/bin/python - "$P/mtp-rt" <<'PY'
+import json, sys
+from pathlib import Path
+rt = Path(sys.argv[1])
+m = json.loads((rt / "complete.json").read_text(encoding="utf-8"))
+print("schema", m["schema"], "| trunk_vocab", m.get("trunk_vocab"), "| indexer", m.get("indexer"))
+for name, size in m["artifacts"].items():
+    actual = (rt / name).stat().st_size
+    print(f"{name}: record {size} B, on disk {actual} B, {'ok' if size == actual else 'MISMATCH'}")
+names = [line.split()[0] for line in (rt / "dense.txt").read_text(encoding="utf-8").splitlines() if line.split()]
+print("top-level vocab tensors:", [n for n in names if n in ("token_embd.weight", "output.weight")] or "none")
+PY
+```
+
+`schema` 必须是 **2**、`trunk_vocab` 必须是 **true**，四个尺寸都要与记录相符，`dense.txt` 里不得出现顶层
+`token_embd.weight` 或 `output.weight`。`indexer` 取决于源 sidecar 的版本：出版的 Q8_0 文件带有四个
+`blk.40.indexer.*` 张量，转出 `true`；没有这些张量的旧 sidecar 转出 `false`，草稿层保留稠密注意力。
+两种都是有效记录——这个字段说明的是源文件带了什么。启动器自己的复用判据还额外要求 `indexer` 键存在，
+且记录里的源文件名与尺寸和磁盘上的 sidecar 相符。
+
+**想保留旧运行时做 A/B**，就把新的写到它旁边而不是覆盖它，只在另一份测试配置里改 `--mtp`：
+
+```sh
+terminal/.venv/bin/python terminal/tools/mtp_qwen4_rt.py \
+    --gguf "$M/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf" --out "$P/mtp-rt-dedup"
+# 在运行配置的副本里： "--mtp", "$P/mtp-rt"  ->  "$P/mtp-rt-dedup"
+```
+
+原目录与原配置就是回到基线的办法。不要复制整个主模型。
+
+**转换失败后如何重试。**工具一开始就移除旧的 `complete.json`，在输出目录旁的临时目录里转换，
+成功后才用 rename 发布四个产物与记录。所以失败的运行**不留完成记录**——旧的 `complete.json` 不会被保留——
+即使先前四个文件还在，该目录也不是一套完整产物。再跑一次同一条命令即可发布完整产物集；
+绝不要在缺少记录的目录上启动引擎。
+
+**正在运行的引擎会一直用它已加载的权重。**替换文件不会改变在跑的实例，它在你下次加载时才读取新运行时。
 
 ## 运行服务
 <a id="serving-it"></a>
@@ -321,8 +420,16 @@ runner **没有**启用它。模板的行为不等于服务端记忆。
 **MTP 层的代价。**去重后的运行时占 **907 MiB** 显存（816 个专家、67 个稠密），
 去重前是 **1,938 MiB**——差出来的 1,030.6 MiB 是引擎根本不会读取的 trunk embedding 与 head 副本。
 在一张 RTX 3080 Ti 上按默认自动驻留实测（131,072 上下文、`--kv-grow`、512 MiB 预留），
-省下的显存把初始驻留专家数从 10,240 中的 **3,307 提到 3,941**。加速是付出这个代价之后剩下的收益：
-在全部专家本来就放得下的卡上，权衡不同。
+省下的显存把初始驻留专家数从 10,240 中的 **3,307 提到 3,941**，长提示 KV 增长后从 3,089 提到 3,723——
+两个阶段都多 634 个专家。加速是付出这个代价之后剩下的收益：在全部专家本来就放得下的卡上，权衡不同。
+
+**比了什么、怎么比的。**`dense.bin` 从 1,151,024,128 字节（32 个张量）降到 70,335,488 字节（30 个）：
+新版 blob 恰好是旧版的前缀，移除的两个条目是顶层 `token_embd.weight` 与 `output.weight`，各 540,344,320 字节。
+`experts.bin` 与 `experts.txt` 逐字节一致，SHA-256 相同。单元测试检查 30 个保留条目的顺序并抽查载荷；
+30/30 载荷相等、全部属性与整个 dense 前缀的逐字节对照来自两份真实产物的比较，不是单测得出的。
+该机器上每个配置跑两轮，观察到短答平均 decode 158.55 → 166.90 tok/s、长提示 decode 180.95 → 191.10 tok/s
+（+5.27%、+5.61%）。两臂文本并未完全一致，所以这只是该负载上的本机观察，不作为对外发布的涨幅，
+也没有因此改动任何默认值。
 
 ### MTP 草稿模型的 indexer（MTP QSA）
 <a id="the-mtp-drafters-indexer-mtp-qsa"></a>
@@ -456,6 +563,11 @@ GGUF 的 `tokenizer.ggml.pre` 是 `qwen4`。它使用与 `qwen35` 相同的预�
 - **greedy 文本在不同投机宽度下不是逐位稳定的。**带 `--spec` 时验证窗口一次计算多个位置，改变归约顺序；
   接近平局的 argmax 于是以不同方式打破。同一提示的两次运行在第 52 个 token 处分歧，之后都继续为连贯文本。
   用 `--spec-follow` 在同一段文本上比较设置，用 `--window-hashes` 加 `--adapt-every 0` 比较两个构建的算术。
+  **比较 `--window-hashes` 时，先固定专家布局与 CPU/GPU 分工，用同一 runtime 重跑作对照，然后按 position 与 width
+  对齐窗口。**自动探测的 PCIe 分担比例与 prefill 的 CPU 分担都会在运行之间变化，按行号直接比较就会把并非算术差异的
+  东西报成差异。在 `--expert-cache 3307 --adapt-every 0 --pcie-frac 0.55` 与 `STRATA_PREFILL_CPU_SHARE=0` 下，
+  一张 RTX 3080 Ti 上串行跑旧/新/新/旧四轮，每轮都是 MTP 58/70、71 个窗口，四份完整窗口文件逐字节相同。
+  这个开关是配置受控时的细粒度诊断手段，不是通用的相等性判据。
 - 文件内嵌 MTP 块与 sidecar 是同一份权重。加载 sidecar（`--mtp`）才启用草稿；trunk 视图有意不携带 `blk.40`。
 - **草稿模型的 indexer 已实现；快照的一处角落仍是近似。**借用前缀结束在 indexer 块中间，所以那一个池化键
   最多 `idx_block - 1` 个单元从续写位置重建（见上文）。其余都是模型自己的选择。本文每个数字都来自一张 RTX 3080 Ti。
@@ -469,17 +581,17 @@ cd terminal
     tools.test_mtp_qwen4_rt tools.test_qwen4_run
 ```
 
-134 个测试，4 个跳过（跳过项需要不在场的分词器 fixture）。
+138 个测试，4 个跳过（跳过项需要不在场的分词器 fixture）。
 
 | 测试 | 检查内容 |
 | --- | --- |
-| `test_qwen4_split_gguf.py` | 元数据截断与 F32 字节；**Q8_0 块字节经拆分后原样保留**；行数与元数据不符会被拒绝；失败或中断的写入保留先前输出，不留临时文件。 |
+| `test_qwen4_split_gguf.py` | 元数据截断与 F32 字节；**Q8_0 块字节经拆分后原样保留**；行数与元数据不符会被拒绝；失败或中断的写入保留先前输出，不留临时文件；首次安装输出到尚不存在的目录时会先创建它（含多级父目录）再写任何临时文件，所以快速开始的第一条命令在全新模型目录里就能跑。 |
 | `test_strata_tokenizer.py` | `qwen4` 是带 `ignore_merges` 的 `qwen35` 规则，含一个区分两条规则的用例；英文 oracle；真实 GGUF → `extract()` → `from_dir()` 往返，覆盖空合并集、CJK 整词、组合记号、emoji 与控制字符。 |
 | `test_make_profile.py` | `--n-layer` 与不变的 48 层默认；完整 40 层 CLI 路径及其重读校验。 |
 | `test_qwen4_intake.py` | `pre="qwen4"` 集合能构建并探测（用例 A）；草稿模型报告对 Qwen4 指向 `tools/mtp_qwen4_rt.py`，对 Flash-Next 保留 `tools/mtp_pack.py`。 |
 | `test_iq_pack.py` | `native_experts.txt` 最后发布：中断的运行不留完成标记，续跑不依赖它，完整的旧 pack 能在之后中断的索引写入中幸存。 |
 | `test_mtp_qwen4_rt.py` | 四个草稿产物只在转换成功后发布，附带尺寸校验过的 `complete.json`；失败的运行保留先前产物集。indexer 张量按其真实 kind、行数与逐字节精确的载荷转换；`--plus-one-norms` 覆盖 indexer norm；没有 indexer 的旧 sidecar 仍能转换，且不携带任何此类张量；完成记录在两种情形下都如实写明 indexer 是否存在。trunk 的 `token_embd.weight` 与 `output.weight` 不被复制进运行时，二进制 blob 以最后一个参与计算的张量结尾，每个保留张量的位置与逐字节载荷不变，路由专家不受影响，完成记录在有无 indexer 两种情形下都标明已去重的布局。 |
-| `test_qwen4_run.py` | 启动器，用假硬件与工具离线运行：`--check` 什么都不改，空闲显存不足与端口被占在准备之前被拒绝，构建使用检测到的架构与完整 requirements，不完整的 pack/草稿模型被重建，早于 indexer 的草稿记录被重转而当前记录被复用，shared settings 合并不丢用户键。 |
+| `test_qwen4_run.py` | 启动器，用假硬件与工具离线运行：`--check` 什么都不改，空闲显存不足与端口被占在准备之前被拒绝，构建使用检测到的架构与完整 requirements，不完整的 pack/草稿模型被重建，早于 indexer 的草稿记录被重转而当前记录被复用，shared settings 合并不丢用户键。对着临时本地 bare 远端：跨越完成条件变更的 `--update` 快进后把本次运行交给目标提交的 runner，由它重转旧运行时并且只询问一次重启；无可快进时 `--update` 沿用当前判定、不做交接；没有配置 upstream 且已跟踪文件有本地改动时，`--build-only` 仍能迁移 schema-1 运行时，trunk/pack/profile 不被重建，再跑一次五个草稿文件都不重写。拒绝提示（无 upstream、脏树）指向 `--build-only`，而不是要求 stash。 |
 
 服务侧改动有自己的回归测试——`serve.test_effort_paths` 与 `serve.test_model_card_sampling`
 （34 个测试：三条 API 路径上的 Qwen4 effort 方言，config/shared/settings，以及带显式覆盖的 Qwen4+MTP

@@ -152,10 +152,18 @@ directional reference points, not a like-for-like verdict.
 - Upstream's in-flight work (#440's PLE reader, BasinKV configurations) should be re-measured when it
   lands; the numbers above are a snapshot at `df2c3ff30`, not a moving target.
 
+## Maintenance direction
+
+`qwen4-35b-dev` remains this fork's own high-performance route and is maintained as such; the numbers above are a
+snapshot, not a commitment to track upstream. Other upstream improvements may be absorbed selectively when they earn
+their cost here, and exposing upstream's Qwen4 route as an optional backend is worth studying. None of that is done in
+this round: no upstream merge, no route-selection parameter, no periodic sync job. Every performance statement keeps
+its hardware, configuration and workload attached.
+
 ## References
 
 - [QWEN4.md](QWEN4.md) — this branch's adaptation, conversion chain and speed measurements.
-- [PR #430](https://github.com/simplexai-labs/PolyStrata/pull/430) — this branch's submission.
+- [PR #430](https://github.com/simplexai-labs/PolyStrata/pull/430) — this branch's submission (closed).
 - [#440](https://github.com/simplexai-labs/PolyStrata/pull/440) — upstream's PLE O_DIRECT reader (open).
 - [Niko1221/Strata#7774](https://github.com/Niko1221/Strata/pull/7774) — the reference implementation this
   branch's conversion tools follow.

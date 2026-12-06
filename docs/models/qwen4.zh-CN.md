@@ -24,6 +24,12 @@ cd PolyStrata
 运行时不再携带这两份副本；schema 为 1、或缺这个标记的记录早于本次去重，会被重转。
 上次中断留下的半成品会被重建，不会被当成完成品。
 配置文件原子写入；已有的 shared settings 只补缺省值，不覆盖你自己设过的键。
+
+**升级本次去重之前做好的安装。**只有草稿运行时需要变。`./qwen4-run.sh --build-only` 会重转它，
+trunk 视图、pack 与 profile 原样保留；这个入口不需要 upstream、不做 git 同步，同时也会写入运行配置并填补
+shared settings 的缺省值。跟踪自己远端的干净检出可以用 `--update`：它先快进，再把本次运行交给目标提交的 runner，
+于是产物按新规则判定。想原样保留自己的运行配置，就自己跑 `terminal/tools/mtp_qwen4_rt.py`。
+三条命令、事后核对办法，以及保留旧运行时的 A/B 布局见[技术页](../QWEN4.zh-CN.md#upgrading-an-existing-install)。
 模型文件还没下载的话用 `./qwen4-run.sh --download`（约 32 GiB）；只想检查机器是否满足条件用 `./qwen4-run.sh --check`。
 启动后在 `http://127.0.0.1:8080/v1` 提供 OpenAI 兼容接口，浏览器打开 `http://127.0.0.1:8080/` 可看监控面板。
 
