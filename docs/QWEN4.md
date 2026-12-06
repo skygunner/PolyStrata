@@ -112,7 +112,10 @@ Artifacts are reused only when they are **complete**: the pack needs `native_exp
 which `iq_pack.py` publishes last, after every selected expert artifact; the MTP runtime needs `complete.json`, a
 size-checked record of all four files that also states whether the runtime carries the drafter's indexer. A record
 without that field predates the indexer and is reconverted: its sizes are self-consistent, so they alone cannot reveal
-the missing tensors, and serving it would silently keep the dense-attention approximation. A half-written pack or
+the missing tensors, and serving it would silently keep the dense-attention approximation. The record also states
+`trunk_vocab`: the drafter reads the trunk's embedding and head through the weight table it is bound to, so its runtime
+must not carry a second copy of either. A schema-1 record, or one without that marker, predates the deduplication and
+is reconverted: it still holds both copies, 1,030.6 MiB of VRAM the engine never reads. A half-written pack or
 drafter from an interrupted run is rebuilt, not served.
 The run config is written atomically (temporary file, then rename), and an existing `*.shared-settings.json` is merged:
 your keys are kept, only missing defaults are filled in.
@@ -132,7 +135,8 @@ python terminal/tools/iq_pack.py --gguf "$M/trunk40/Qwen4-35B-A3B-UD-IQ4_XS-trun
 # 3. an even expert profile: 40 layers x 256 experts (make_profile.py defaults to Flash-Next's 48)
 python terminal/tools/make_profile.py --no-base --n-layer 40 --n-expert 256 --out "$P/expert-profile.bin"
 
-# 4. the MTP sidecar as a drafter runtime (optional, but it is where the speed is)
+# 4. the MTP sidecar as a drafter runtime (optional, but it is where the speed is).
+#    The sidecar's top-level token_embd/output are not copied: the drafter reads both from the trunk it is bound to.
 python terminal/tools/mtp_qwen4_rt.py --gguf "$M/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf" --out "$P/mtp-rt"
 ```
 
@@ -507,7 +511,7 @@ cd terminal
 | `test_make_profile.py` | `--n-layer` and the unchanged 48-layer default; the full 40-layer CLI path with its re-read verification. |
 | `test_qwen4_intake.py` | A `pre="qwen4"` set builds and probes (case A); the drafter report points at `tools/mtp_qwen4_rt.py` for Qwen4 and keeps `tools/mtp_pack.py` for Flash-Next. |
 | `test_iq_pack.py` | `native_experts.txt` is published last: an interrupted run leaves no completion marker, a resume does not depend on it, and a complete old pack survives a later interrupted index write. |
-| `test_mtp_qwen4_rt.py` | The four drafter artifacts are published only after a successful conversion, with a size-checked `complete.json`; a failed run keeps the previous set. The indexer tensors convert with their real kinds, rows and byte-exact payloads; `--plus-one-norms` reaches the indexer norms; an older sidecar without an indexer still converts and carries none of those tensors; the completion record reports the indexer's presence in both directions. |
+| `test_mtp_qwen4_rt.py` | The four drafter artifacts are published only after a successful conversion, with a size-checked `complete.json`; a failed run keeps the previous set. The indexer tensors convert with their real kinds, rows and byte-exact payloads; `--plus-one-norms` reaches the indexer norms; an older sidecar without an indexer still converts and carries none of those tensors; the completion record reports the indexer's presence in both directions. The trunk's `token_embd.weight` and `output.weight` are not copied into the runtime, the blob ends with the last computed tensor, every retained tensor keeps its place and byte-exact payload, the routed experts are untouched, and the completion record marks the deduplicated layout with and without an indexer. |
 | `test_qwen4_run.py` | The launcher, offline with fake hardware and tools: `--check` changes nothing, free VRAM and a busy port are refused before preparation, the build uses the detected architecture and the full requirements, incomplete packs/drafters are rebuilt, a drafter record predating the indexer is reconverted while a current one is reused, and shared settings are merged without losing user keys. |
 
 The serving changes have their own regressions — `serve.test_effort_paths` and `serve.test_model_card_sampling`

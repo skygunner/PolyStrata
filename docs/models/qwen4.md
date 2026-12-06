@@ -24,9 +24,11 @@ preflight it builds the engine if needed (the CUDA architecture is detected from
 
 Artifacts are reused only when they are **complete**: the pack's completion marker `native_experts.txt` is written
 last, and the drafter runtime carries a size-checked `complete.json` that also states whether the drafter's indexer is
-present — a record without that field predates the indexer and is reconverted. A half-written artifact from an
-interrupted run is rebuilt, never served. The config is written atomically, and an existing shared-settings file is
-merged — your keys are kept, only missing defaults are filled in.
+present — a record without that field predates the indexer and is reconverted. The record also states `trunk_vocab`:
+the drafter reads the trunk's embedding and head through the weight table it is bound to, so its runtime carries no
+second copy of either; a schema-1 record, or one without that marker, predates the deduplication and is reconverted.
+A half-written artifact from an interrupted run is rebuilt, never served. The config is written atomically, and an
+existing shared-settings file is merged — your keys are kept, only missing defaults are filled in.
 
 If the model files are not on disk yet, use `./qwen4-run.sh --download` (about 32 GiB). Once running, the OpenAI-compatible
 API is at `http://127.0.0.1:8080/v1` and the monitoring panel at `http://127.0.0.1:8080/`.
