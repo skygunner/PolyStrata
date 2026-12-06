@@ -24,7 +24,7 @@
 | 融合投影 | **按量化字节行**拆分为独立张量（不重量化） | 以融合形式原生读取（`attn_qkv_gate`、`ssm_beta_alpha`、`*_down_inject`） |
 | PLE n-gram 表 | 出版第二分片单独作为 `--ple-gguf` 传入 | poly 引擎从出版分片读取；[#440](https://github.com/simplexai-labs/PolyStrata/pull/440)（open）将其改为逐行 O_DIRECT 读取 |
 | 专家 profile | `tools/make_profile.py --n-layer 40` → `expert-profile.bin` | setup 准备 → `expert-profile.txt` |
-| MTP 权重 | 独立 Q8_0 sidecar（`MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf`，1.87 GiB）→ 草稿运行时（`tools/mtp_qwen4_rt.py`），以 `--mtp` 传入；占 1,915 MiB VRAM | 出版 UD 文件内嵌的 `blk.40`：Q5_K 矩阵、F32 norm、BF16 indexer；自动加载，无需开关 |
+| MTP 权重 | 独立 Q8_0 sidecar（`MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf`，1.87 GiB）→ 草稿运行时（`tools/mtp_qwen4_rt.py`），以 `--mtp` 传入；trunk 词表去重后占 907 MiB VRAM（去重前 1,938 MiB） | 出版 UD 文件内嵌的 `blk.40`：Q5_K 矩阵、F32 norm、BF16 indexer；自动加载，无需开关 |
 | MTP attention | indexer/QSA 路径**已实现**——转换 sidecar 的 `blk.40.indexer.*`，块打分 → top-k → 只注意选中单元；`STRATA_MTP_INDEXER=0` 保留稠密近似（[详情](QWEN4.md#the-mtp-drafters-indexer-mtp-qsa)） | 保留 indexer/QSA 路径（`blk.40.indexer.*` 按 trunk attention 块方式加载） |
 | 验证窗口 | `--spec 2` 固定上限；`--spec-min-p` 保持 `0.0`；可用 suffix drafter | 不传 `--window` 时引擎为该模型解析出默认上限 **8**（GDN 循环状态；`snaps_spread()` 为 true，因为 `full_snaps_` 只在 DFlash2 路径置位）；自适应 `DraftPolicy` 随后逐轮选择窗口大小 |
 | KV / 内存 | `--kv-grow`：仅为实际到达的 cell 分配 KV | `--conversation-cache-mib auto`（8 GiB，本测试最多 4 个驻留会话）；BasinKV 卸载可用，但被测配置未启用 |
@@ -75,7 +75,7 @@
 | 65,499 | 3,704–3,731 tok/s | 2,094–2,169 tok/s |
 | 130,652 | 3,466–3,516 tok/s | 1,819–1,887 tok/s |
 
-Decode：本分支在这些请求上测得 147.4–178.9 tok/s（逐请求接受率 69.9–92.4%）；上游默认窗口 sweep 测得 114.9–172.0 tok/s。在出货的 131,072 上下文下的专家驻留：本分支将 10,240 个 trunk 专家中的 3,305 个保持在 VRAM，另加 1,915 MiB 草稿（见 [QWEN4.md](QWEN4.md)）；上游日志报告 10,496 个路由专家中的 4,796 个驻留在 7.6 GiB（其计数包含内嵌草稿块），结束时剩余 723 MiB 空闲。
+Decode：本分支在这些请求上测得 147.4–178.9 tok/s（逐请求接受率 69.9–92.4%）；上游默认窗口 sweep 测得 114.9–172.0 tok/s。在出货的 131,072 上下文下的专家驻留：本分支将 10,240 个 trunk 专家中的 3,305 个保持在 VRAM，另加 1,915 MiB 草稿（见 [QWEN4.md](QWEN4.md)）——这是 **trunk 词表去重之前**的快照，去重后同上下文下草稿已降至 907 MiB、初始驻留升至 3,941；上游日志报告 10,496 个路由专家中的 4,796 个驻留在 7.6 GiB（其计数包含内嵌草稿块），结束时剩余 723 MiB 空闲。
 
 **这些跨路径数字带有真实的 caveat：**
 
@@ -89,7 +89,7 @@ Decode：本分支在这些请求上测得 147.4–178.9 tok/s（逐请求接受
 ## 分析
 
 - **两条路径的接受率差距主因是窗口深度，而非草稿精度。** 在上限同为 2 时，上游内嵌 Q5_K 草稿接受率 82–85%（greedy 验证）——与本分支 Q8_0 sidecar 在 `--spec 2` 下的区间相同（其自身 serve 制度下 ~82%；[QWEN4.md](QWEN4.md#speed) 中 teacher-forced greedy 为 0.703）。默认上限下的 73.5% 是自适应策略更深轮次的产物，测量 1 表明它换来的是吞吐而非质量损失。因此本快照**不**支持"Q5_K 内嵌草稿本质上差于 Q8_0 sidecar"的说法。
-- **草稿精度与 VRAM 及驻留之间存在权衡。** Q8_0 sidecar 占 1,915 MiB VRAM；内嵌 Q5_K 块只占其一小部分（出版文件中其矩阵为 Q5_K）。在 12 GB 卡上，这个差额转化为 trunk 专家驻留。在一切都放得下的卡上，权衡不同。
+- **草稿精度与 VRAM 及驻留之间存在权衡。**上面快照中 Q8_0 sidecar 占 1,915 MiB VRAM；trunk 词表去重后已降至 **907 MiB**（改动前同卡同配置实测 1,938 MiB），因此与内嵌 Q5_K 块的差距已比该快照显示的小得多。内嵌块仍然更小（出版文件中其矩阵为 Q5_K）。在 12 GB 卡上，这个差额转化为 trunk 专家驻留。在一切都放得下的卡上，权衡不同。
 - **本分支现在也跑 indexer。** sidecar 的 `blk.40.indexer.*` 张量已转换，草稿层跑与 trunk 相同的块打分 / top-k 选择，因此 dense-attention 近似不再是本分支的限制，而是可选项（`STRATA_MTP_INDEXER=0`，或 sidecar 本身没有这些张量）。在同一台机器的 64K 提示下，indexer 写回答比近似**快 10.8%**（[详情](QWEN4.md#the-mtp-drafters-indexer-mtp-qsa)）。上面同上限的接受率是在近似路径下测的，仍作为该配置的数字成立。
 - **本分析没有改变任何一边的默认值。** `--window 2` 变体是上游检出上的诊断配置；本分支照旧出货 `--spec 2`。后续另一项工作依据参考实现与同机 A/B 证据把 `--mtp-hnorm` 定为 `stream`（[详情](QWEN4.md#two-defaults-measured)）；`--spec-min-p` 仍为 `0.0`。
 

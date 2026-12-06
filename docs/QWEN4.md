@@ -346,9 +346,11 @@ because the cached prefix does most of the prompt work.
 
 ![The serving monitor during that session: 192.9 tok/s decode, 1,906 tok/s prefill, 117 requests, 3,305 cached experts](media/qwen4-35b-a3b-monitor.png)
 
-**What the MTP layer costs.** It takes 1,915 MiB of VRAM (816 experts, 580 dense, the rest head and norms), and the
-resident expert count drops from about 4,835 to about 3,645 of 10,240. The speedup is what is left after paying that:
-on a card where every expert already fits, the trade is different.
+**What the MTP layer costs.** With the deduplicated runtime it takes **907 MiB** of VRAM (816 experts, 67 dense),
+against **1,938 MiB** before the trunk's embedding and head were dropped from it — 1,030.6 MiB the engine never read.
+Measured at default auto residency on one RTX 3080 Ti (131,072 context, `--kv-grow`, 512 MiB reserve), the freed VRAM
+raises the initial resident expert count from **3,307 to 3,941** of 10,240. The speedup is what is left after paying
+that: on a card where every expert already fits, the trade is different.
 
 ### The MTP drafter's indexer (MTP QSA)
 
@@ -502,7 +504,7 @@ cd terminal
     tools.test_mtp_qwen4_rt tools.test_qwen4_run
 ```
 
-115 tests, 4 skipped (the skips need a tokenizer fixture that is not present).
+134 tests, 4 skipped (the skips need a tokenizer fixture that is not present).
 
 | Test | Checks |
 | --- | --- |

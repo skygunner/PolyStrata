@@ -30,7 +30,7 @@ GGUF files on both routes.
 | Fused projections | split into separate tensors **by quantized byte rows** (no requantization) | read natively in fused form (`attn_qkv_gate`, `ssm_beta_alpha`, `*_down_inject`) |
 | PLE n-gram table | published shard 2 passed separately as `--ple-gguf` | read by the poly engine from the published shard; [#440](https://github.com/simplexai-labs/PolyStrata/pull/440) (open) reworks this to row-by-row O_DIRECT reads |
 | Expert profile | `tools/make_profile.py --n-layer 40` → `expert-profile.bin` | setup preparation → `expert-profile.txt` |
-| MTP weights | separate Q8_0 sidecar (`MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf`, 1.87 GiB) → drafter runtime (`tools/mtp_qwen4_rt.py`), passed as `--mtp`; costs 1,915 MiB VRAM | `blk.40` embedded in the published UD file: Q5_K matrices, F32 norms, BF16 indexer; loaded automatically, no flag |
+| MTP weights | separate Q8_0 sidecar (`MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf`, 1.87 GiB) → drafter runtime (`tools/mtp_qwen4_rt.py`), passed as `--mtp`; costs 907 MiB VRAM after the trunk-vocab dedup (1,938 MiB before it) | `blk.40` embedded in the published UD file: Q5_K matrices, F32 norms, BF16 indexer; loaded automatically, no flag |
 | MTP attention | indexer/QSA path **implemented** — the sidecar's `blk.40.indexer.*` converted, block scores → top-k → selected cells; `STRATA_MTP_INDEXER=0` keeps the dense approximation ([details](QWEN4.md#the-mtp-drafters-indexer-mtp-qsa)) | indexer/QSA path retained (`blk.40.indexer.*` loaded like a trunk attention block) |
 | Verify window | `--spec 2` fixed cap; `--spec-min-p` stays `0.0`; suffix drafter available | no `--window` → the engine resolves a default cap of **8** for this model (GDN recurrent state, `snaps_spread()` true because `full_snaps_` is only set on the DFlash2 path); the adaptive `DraftPolicy` then picks the size per round |
 | KV / RAM | `--kv-grow`: KV allocated only for cells reached | `--conversation-cache-mib auto` (8 GiB, up to 4 parked conversations here); BasinKV offload available but not enabled in the measured config |
@@ -98,7 +98,8 @@ The branch's own serve log on the same box and the same UD-IQ4_XS file, same har
 Decode: this branch measured 147.4–178.9 tok/s across those requests (acceptance 69.9–92.4% per request);
 upstream's default-window sweep measured 114.9–172.0 tok/s. Expert residency at the shipped 131,072
 context: this branch keeps 3,305 of 10,240 trunk experts in VRAM plus the 1,915 MiB drafter
-([QWEN4.md](QWEN4.md)); upstream's log reports 4,796 of 10,496 routed experts in 7.6 GiB (its count includes
+([QWEN4.md](QWEN4.md)) — a snapshot taken **before** the trunk-vocab deduplication, which has since cut the drafter
+to 907 MiB and raised initial residency to 3,941 at the same context; upstream's log reports 4,796 of 10,496 routed experts in 7.6 GiB (its count includes
 the embedded drafter block) with 723 MiB free at the end.
 
 **These cross-route numbers carry real caveats:**
@@ -126,8 +127,10 @@ directional reference points, not a like-for-like verdict.
   [QWEN4.md](QWEN4.md#speed)). The 73.5% at the default cap is what the adaptive policy's deeper rounds
   produce, and Measurement 1 shows it buys throughput rather than losing quality. This snapshot therefore
   does **not** support a claim that the Q5_K embedded drafter is intrinsically worse than the Q8_0 sidecar.
-- **Drafter precision trades against VRAM and residency.** The Q8_0 sidecar costs 1,915 MiB of VRAM; the
-  embedded Q5_K block is a fraction of that (its matrices are Q5_K in the published file). On a 12 GB card
+- **Drafter precision trades against VRAM and residency.** The Q8_0 sidecar cost 1,915 MiB of VRAM in the snapshot
+  above; the trunk-vocab deduplication has since cut it to **907 MiB** (1,938 MiB measured immediately before the
+  change, same card and config), so the gap to the embedded Q5_K block is now much narrower than this snapshot
+  showed. The embedded block is still smaller (its matrices are Q5_K in the published file). On a 12 GB card
   that difference goes to trunk expert residency. On a card where everything fits, the trade is different.
 - **This branch now runs the indexer too.** The sidecar's `blk.40.indexer.*` tensors are converted and the draft
   layer runs the same block-score / top-k selection as the trunk, so the dense-attention approximation is no longer
