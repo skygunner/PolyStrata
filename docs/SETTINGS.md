@@ -383,7 +383,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_WDDM_BUDGET` | number | AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md) |
 | `STRATA_WDDM_MARGIN_MIB` | number | AMD | [AMD_HIP.md](AMD_HIP.md) |
 
-## Switches that go back to earlier behaviour (134)
+## Switches that go back to earlier behaviour (135)
 
 These behaviours are on by default. Setting the switch returns the earlier behaviour; the notes in the register say which
 version made it the default.
@@ -448,6 +448,7 @@ version made it the default.
 | `STRATA_MMVQ_IL_SM80` | text | NVIDIA and AMD | v0.2.16 | [DETAILS.md](DETAILS.md), [MMVQ_IL_TABLE.md](MMVQ_IL_TABLE.md), [release-notes-0.2.7.md](release-notes-0.2.7.md) |
 | `STRATA_MTP_BATCH_F16` | on / off | NVIDIA and AMD, Intel Arc | v0.2.16 | - |
 | `STRATA_MTP_BATCH_RING` | on / off | NVIDIA and AMD, Intel Arc | v0.2.16 | - |
+| `STRATA_MTP_INDEXER` | on / off | NVIDIA and AMD | - | [QWEN4.md](QWEN4.md), [QWEN4_ENGINE_PATHS.md](QWEN4_ENGINE_PATHS.md), [QWEN4_ENGINE_PATHS.zh-CN.md](QWEN4_ENGINE_PATHS.zh-CN.md) |
 | `STRATA_NAN_GUARD` | number | NVIDIA and AMD | v0.2.16 | [DETAILS.md](DETAILS.md) |
 | `STRATA_NO_DOT_X4` | on / off | CPU | v0.2.20 | - |
 | `STRATA_NO_IQ512` | on / off | CPU | v0.2.16 | - |

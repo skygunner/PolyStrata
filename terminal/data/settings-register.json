@@ -25905,6 +25905,52 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_MTP_INDEXER",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/mtp.cpp",
+     "line": 519,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN4.md:475",
+    "docs/QWEN4.md:494",
+    "docs/QWEN4.md:496",
+    "docs/QWEN4_ENGINE_PATHS.md:34",
+    "docs/QWEN4_ENGINE_PATHS.md:137",
+    "docs/QWEN4_ENGINE_PATHS.zh-CN.md:28",
+    "docs/QWEN4_ENGINE_PATHS.zh-CN.md:93",
+    "docs/QWEN4.zh-CN.md:439",
+    "docs/QWEN4.zh-CN.md:458",
+    "docs/QWEN4.zh-CN.md:460",
+    "docs/models/qwen4.md:102",
+    "docs/models/qwen4.zh-CN.md:83"
+   ],
+   "first_commit": "aecfe3c89f",
+   "first_date": "2026-12-06",
+   "since": null,
+   "last_commit": "aecfe3c89f",
+   "last_date": "2026-12-06",
+   "status": "rollback",
+   "owner": "core",
+   "note": "[reviewed] On when the drafter runtime carries all four blk.40.indexer.* tensors and an indexer geometry; =0 keeps the previous dense window attention over the retained cells. [src/core/mtp.cpp:519]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_MTP_KEEP",
    "backends": [
     "cuda-hip"
