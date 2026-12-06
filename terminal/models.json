@@ -9,5 +9,15 @@
     "ram_gb": 32.3,
     "aliases": ["qwen4", "qwen4-35b", "Qwen4-35B-A3B"],
     "notes": "Strata engine path, geometry q4_lite. Measured on one RTX 3080 Ti 12 GB: 155 tok/s decode with MTP --spec 2, 106 without. Needs the trunk40 view (tools/qwen4_split_gguf.py), not the published shard 1. See docs/QWEN4.md."
+  },
+  "qwen4-35b-a3b-ud-q5_k_m": {
+    "display_name": "Qwen4-35B-A3B UD-Q5_K_M (MTP)",
+    "backend": "qwen4exp",
+    "params_total": "35B",
+    "params_active": "3B",
+    "quantization": "UD-Q5_K_M",
+    "mtp": true,
+    "aliases": ["qwen4-q5", "qwen4-35b-q5_k_m", "Qwen4-35B-A3B-UD-Q5_K_M"],
+    "notes": "Strata engine path, geometry q4_lite. Same trunk40 conversion chain as UD-IQ4_XS (qwen4_split_gguf.py, iq_pack.py --compat-bf16, make_profile.py --n-layer 40, mtp_qwen4_rt.py). Runs with the same engine arguments as the IQ4_XS config (--spec 2, --prefill auto, --max-context 131072, --kv-grow, --vram-reserve-mib 512) so the two tiers can be compared. Not yet benchmarked on this machine."
   }
 }
