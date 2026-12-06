@@ -154,6 +154,28 @@ class TrunkView(unittest.TestCase):
             np.testing.assert_array_equal(rows_bytes(t["blk.1.hc_ffn_down.weight"]), src_rows[:LR])
             np.testing.assert_array_equal(rows_bytes(t["blk.1.hc_ffn_inject.weight"]), src_rows[LR:])
 
+    def test_a_first_install_creates_the_output_directory(self):
+        # The documented first command writes $M/trunk40/<name>.gguf, and a fresh install has no trunk40/ yet. The
+        # splitter must create the output's parent before it opens the temporary file, so the runner and a manual
+        # invocation both succeed on the first try instead of failing on a missing directory.
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            src = Path(td) / "model-00001-of-00002.gguf"
+            out = Path(td) / "models" / "trunk40" / "nested" / "trunk.gguf"
+            write_fixture(src)
+            self.assertFalse(out.parent.exists())
+            argv = sys.argv
+            sys.argv = ["qwen4_split_gguf.py", "--gguf", str(src), "--out", str(out)]
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(SPLIT.main(), 0)
+            finally:
+                sys.argv = argv
+            self.assertTrue(out.is_file())
+            self.assertFalse(Path(str(out) + ".tmp").exists())
+            r = gguf.GGUFReader(str(out))
+            self.assertEqual(r.fields["qwen4exp.block_count"].contents(), 2)
+            self.assertNotIn("blk.2.mtp.weight", {t.name for t in r.tensors})
+
     def test_a_row_count_that_disagrees_with_the_geometry_is_refused(self):
         # A wrong split would silently feed the kernels another tensor's rows, so the tool checks the count.
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:

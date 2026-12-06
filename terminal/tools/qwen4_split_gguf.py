@@ -91,6 +91,9 @@ def main() -> int:
     drop_prefix = "blk.%d." % trunk
 
     out = Path(a.out)
+    # A first install has no trunk40/ yet: create the output's parent before the temporary file is opened, so the
+    # documented first command works in a fresh directory. Both the runner and a manual invocation benefit.
+    out.parent.mkdir(parents=True, exist_ok=True)
     tmp = Path(str(out) + ".tmp")
     w = gguf.GGUFWriter(str(tmp), arch="qwen4exp")
     w.data_alignment = r.alignment
