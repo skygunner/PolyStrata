@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# qwen4-run.sh - one command from a fresh clone of the qwen4-35b branch to a running
+# qwen4-run.sh - one command from a fresh clone of the qwen4-35b-dev branch to a running
 # Qwen4-35B-A3B server. Idempotent: existing artifacts are reused, so re-running is safe.
 #
 #   ./qwen4-run.sh                 prepare whatever is missing, then serve
@@ -7,7 +7,8 @@
 #   ./qwen4-run.sh --check         preflight only; change nothing
 #   ./qwen4-run.sh --build-only    prepare everything, do not start the server
 #   ./qwen4-run.sh --rebuild       force a rebuild of the engine
-#   ./qwen4-run.sh --update        fast-forward this checkout, rebuild, then ask whether to start/restart
+#   ./qwen4-run.sh --update        fast-forward this checkout, re-judge the artifacts by the new rules, rebuild,
+#                                  then ask whether to start/restart
 #   ./qwen4-run.sh --stop          stop the instance this launcher started (identity-checked)
 #
 # Overrides: QWEN4_MODEL_DIR, QWEN4_PACK_DIR, QWEN4_PORT, QWEN4_HOST, QWEN4_CUDA_ARCH.
@@ -26,10 +27,12 @@ ENGINE="$ROOT/build-q4lite/strata"
 VENV="$ROOT/terminal/.venv"
 CONFIG="$ROOT/terminal/strata-qwen4-35b-ud-iq4_xs.json"
 SHARED="$ROOT/terminal/strata-qwen4-35b-ud-iq4_xs.shared-settings.json"
-DOWNLOAD=0; CHECK=0; SERVE=1; REBUILD=0; UPDATE=0; STOP=0
+DOWNLOAD=0; CHECK=0; SERVE=1; REBUILD=0; UPDATE=0; STOP=0; HANDOFF=0
 
 # Only the leading comment block is the help text; printing a fixed line range leaked shell code.
 usage() { awk 'NR>1 && /^#/ {print; next} NR>1 {exit}' "${BASH_SOURCE[0]}"; }
+# The invocation as given, so a fast-forward can hand the same request to the target commit's runner.
+ORIG_ARGS=("$@")
 while [ $# -gt 0 ]; do
   case "$1" in
     --download) DOWNLOAD=1 ;;
@@ -37,6 +40,8 @@ while [ $# -gt 0 ]; do
     --build-only) SERVE=0 ;;
     --rebuild) REBUILD=1 ;;
     --update) UPDATE=1; REBUILD=1; SERVE=0 ;;
+    # Internal: the fast-forward already happened in the previous copy of this script. Same run, no second git sync.
+    --update-handoff) UPDATE=1; REBUILD=1; SERVE=0; HANDOFF=1 ;;
     --stop) STOP=1 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "unknown option: $1" >&2; usage >&2; exit 2 ;;
@@ -227,6 +232,40 @@ sys.exit(0 if all(checks) else 1)
 PY
 }
 
+# --update runs BEFORE the artifact verdicts below. A fast-forward can replace this script and the converters with
+# versions whose completion rules are stricter; judging reuse first and merging afterwards would keep the old copy's
+# verdict, and a runtime the new rules reject would still be served. --check stays read-only and never syncs.
+if [ "$UPDATE" -eq 1 ] && [ "$HANDOFF" -eq 0 ] && [ "$CHECK" -eq 0 ]; then
+  say "Updating this checkout (fast-forward only)"
+  git -C "$ROOT" rev-parse --git-dir >/dev/null 2>&1 || die "--update needs a git checkout; $ROOT is not one."
+  BRANCH="$(git -C "$ROOT" symbolic-ref --quiet --short HEAD || true)"
+  [ -n "$BRANCH" ] || die "--update needs a branch, but HEAD is detached. Check out the branch you follow, then re-run."
+  UPSTREAM="$(git -C "$ROOT" rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null || true)"
+  [ -n "$UPSTREAM" ] || die "branch '$BRANCH' has no upstream. --update only follows the upstream configured for this branch; set it once: git branch --set-upstream-to=<remote>/<branch> $BRANCH
+No git sync is needed to prepare or migrate the model files: run $0 --build-only instead."
+  if ! git -C "$ROOT" diff --quiet || ! git -C "$ROOT" diff --cached --quiet; then
+    die "tracked files have local changes; --update will not pull over them (git status --short). Commit them, or leave them alone and prepare/migrate the model files without any git sync: $0 --build-only"
+  fi
+  git -C "$ROOT" fetch --quiet "${UPSTREAM%%/*}" || die "git fetch failed; nothing was changed."
+  BEFORE="$(git -C "$ROOT" rev-parse --short HEAD)"
+  git -C "$ROOT" merge --ff-only --quiet "$UPSTREAM" || die "'$BRANCH' cannot fast-forward to '$UPSTREAM' (rebased, force-pushed, or local commits). Nothing was merged; reconcile it yourself, then re-run."
+  AFTER="$(git -C "$ROOT" rev-parse --short HEAD)"
+  if [ "$BEFORE" = "$AFTER" ]; then
+    echo "already up to date ($AFTER)"
+  else
+    echo "$BEFORE -> $AFTER"
+    # Hand the rest of the run to the target commit's runner: it judges the artifacts by ITS rules, rebuilds,
+    # reconverts what is stale and asks about a restart exactly once. --update-handoff skips this git block, so
+    # there is no second fetch and no recursion. The merge replaced the file this shell is reading, so nothing
+    # after this point in the old copy is relied on.
+    HANDOFF_ARGS=()
+    for arg in ${ORIG_ARGS[@]+"${ORIG_ARGS[@]}"}; do
+      [ "$arg" = "--update" ] || HANDOFF_ARGS+=("$arg")
+    done
+    exec bash "$ROOT/qwen4-run.sh" --update-handoff ${HANDOFF_ARGS[@]+"${HANDOFF_ARGS[@]}"}
+  fi
+fi
+
 TRUNK_OK=0; [ -f "$MODEL_DIR/$TRUNK" ] && TRUNK_OK=1
 PACK_OK=0; if pack_complete; then PACK_OK=1; fi
 MTP_OK=0; if mtp_complete; then MTP_OK=1; fi
@@ -270,23 +309,6 @@ fi
 "$VENV/bin/python" -c 'import numpy, regex, jinja2' 2>/dev/null || \
   "$VENV/bin/python" -m pip install -q -r "$ROOT/terminal/requirements.txt"
 PY="$VENV/bin/python"
-
-if [ "$UPDATE" -eq 1 ]; then
-  say "Updating this checkout (fast-forward only)"
-  git -C "$ROOT" rev-parse --git-dir >/dev/null 2>&1 || die "--update needs a git checkout; $ROOT is not one."
-  BRANCH="$(git -C "$ROOT" symbolic-ref --quiet --short HEAD || true)"
-  [ -n "$BRANCH" ] || die "--update needs a branch, but HEAD is detached. Check out the branch you follow, then re-run."
-  UPSTREAM="$(git -C "$ROOT" rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null || true)"
-  [ -n "$UPSTREAM" ] || die "branch '$BRANCH' has no upstream. Set it once: git branch --set-upstream-to=<remote>/<branch> $BRANCH"
-  if ! git -C "$ROOT" diff --quiet || ! git -C "$ROOT" diff --cached --quiet; then
-    die "tracked files have local changes; --update will not pull over them. Commit or stash them first (git status --short)."
-  fi
-  git -C "$ROOT" fetch --quiet "${UPSTREAM%%/*}" || die "git fetch failed; nothing was changed."
-  BEFORE="$(git -C "$ROOT" rev-parse --short HEAD)"
-  git -C "$ROOT" merge --ff-only --quiet "$UPSTREAM" || die "'$BRANCH' cannot fast-forward to '$UPSTREAM' (rebased, force-pushed, or local commits). Nothing was merged; reconcile it yourself, then re-run."
-  AFTER="$(git -C "$ROOT" rev-parse --short HEAD)"
-  if [ "$BEFORE" = "$AFTER" ]; then echo "already up to date ($AFTER)"; else echo "$BEFORE -> $AFTER"; fi
-fi
 
 if [ "$REBUILD" -eq 1 ] || [ ! -x "$ENGINE" ]; then
   say "Building the engine (geometry q4_lite)"

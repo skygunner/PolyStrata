@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -23,6 +24,41 @@ MTP = "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf"
 TRUNK = "trunk40/Qwen4-35B-A3B-UD-IQ4_XS-trunk40.gguf"
 ARTIFACTS = ("dense.bin", "dense.txt", "experts.bin", "experts.txt")
 CONFIG_NAME = "strata-qwen4-35b-ud-iq4_xs.json"
+
+# The completion rules as published before the trunk-vocab dedup: schema 1, no trunk_vocab marker. A checkout on
+# this version judges a legacy runtime complete, so a fast-forward to stricter rules must re-judge it.
+SCHEMA1_RULES = '''mtp_complete() {
+  [ -f "$MODEL_DIR/$MTP" ] || return 1
+  python3 - "$PACK_DIR/mtp-rt" "$MODEL_DIR/$MTP" <<'PY'
+import json, sys
+from pathlib import Path
+rt, src = Path(sys.argv[1]), Path(sys.argv[2])
+try:
+    m = json.loads((rt / "complete.json").read_text(encoding="utf-8"))
+    checks = [
+        m.get("schema") == 1,
+        m.get("source", {}).get("name") == src.name,
+        m.get("source", {}).get("size") == src.stat().st_size,
+        "indexer" in m,
+    ]
+    checks += [m.get("artifacts", {}).get(name) == (rt / name).stat().st_size
+               for name in ("dense.bin", "dense.txt", "experts.bin", "experts.txt")]
+except Exception:
+    sys.exit(1)
+sys.exit(0 if all(checks) else 1)
+PY
+}
+'''
+
+
+def schema1_runner() -> str:
+    """The launcher under test, with the pre-dedup drafter completion rules grafted in."""
+    text = (REPO / "qwen4-run.sh").read_text(encoding="utf-8")
+    current = re.search(r"^mtp_complete\(\) \{.*?^\}\n", text, re.S | re.M)
+    if not current:
+        raise RuntimeError("no mtp_complete() in the launcher under test")
+    return text.replace(current.group(0), SCHEMA1_RULES)
+
 
 
 def put(path: Path, data: bytes = b"x") -> None:
@@ -96,6 +132,7 @@ class LauncherTests(unittest.TestCase):
             "PIP_LOG": str(self.pip_log),
             "TOOL_LOG": str(self.tool_log),
             "REAL_PYTHON": sys.executable,
+            "FAKE_PUBLISH": str(Path(self.td.name) / "fake_publish.py"),
         })
         env.update({k: str(v) for k, v in extra.items()})
         return env
@@ -320,8 +357,11 @@ class LauncherTests(unittest.TestCase):
         return subprocess.run(["git", "-C", str(cwd or self.root), "-c", "user.email=t@example.invalid",
                                "-c", "user.name=Test", *args], capture_output=True, text=True)
 
-    def make_checkout(self, upstream=True, diverge=False):
+    def make_checkout(self, upstream=True, diverge=False, runner=None):
         """A real git checkout of the launcher with a local bare remote: no network is used."""
+        if runner is not None:
+            self.script.write_text(runner, encoding="utf-8")
+            self.script.chmod(0o755)
         self.git("init", "-q")
         self.git("symbolic-ref", "HEAD", "refs/heads/test")
         self.git("add", "qwen4-run.sh")
@@ -341,18 +381,63 @@ class LauncherTests(unittest.TestCase):
             self.git("commit", "-qm", "local work")
             self.advance_remote()
 
-    def advance_remote(self):
+    def advance_remote(self, runner=None):
         """Put a commit on the remote that this checkout does not have; return its sha."""
         other = Path(self.td.name) / "other"
         if not other.exists():
             cloned = self.git("clone", "-q", str(Path(self.td.name) / "remote.git"), str(other), cwd=Path(self.td.name))
             self.assertEqual(cloned.returncode, 0, cloned.stderr)
+        if runner is not None:
+            script = other / "qwen4-run.sh"
+            script.write_text(runner, encoding="utf-8")
+            script.chmod(0o755)
+            self.git("add", "qwen4-run.sh", cwd=other)
         put(other / "new.txt", b"new\n")
         self.git("add", "new.txt", cwd=other)
         self.git("commit", "-qm", "remote work", cwd=other)
         pushed = self.git("push", "-q", "origin", "test", cwd=other)
         self.assertEqual(pushed.returncode, 0, pushed.stderr)
         return self.git("rev-parse", "HEAD", cwd=other).stdout.strip()
+
+    def publishing_converter(self):
+        """Make the fake venv's mtp_qwen4_rt.py publish a complete schema-2 set, so a migration can succeed offline."""
+        publish = Path(self.td.name) / "fake_publish.py"
+        put(publish, textwrap.dedent("""\
+            import json, sys
+            from pathlib import Path
+            out = Path(sys.argv[sys.argv.index("--out") + 1])
+            src = Path(sys.argv[sys.argv.index("--gguf") + 1])
+            out.mkdir(parents=True, exist_ok=True)
+            for name in ("dense.bin", "dense.txt", "experts.bin", "experts.txt"):
+                (out / name).write_bytes(b"new-" + name.encode())
+            (out / "complete.json").write_text(json.dumps({
+                "schema": 2,
+                "source": {"name": src.name, "size": src.stat().st_size},
+                "artifacts": {n: (out / n).stat().st_size for n in
+                              ("dense.bin", "dense.txt", "experts.bin", "experts.txt")},
+                "indexer": True, "trunk_vocab": True,}, indent=2) + "\\n")
+        """).encode())
+        executable(self.root / "terminal/.venv/bin/python", """\
+            #!/usr/bin/env bash
+            if [ "$1" = "-c" ]; then
+              case "$2" in
+                *"import numpy"*) exit "${REQUIREMENTS_STATUS:-0}" ;;
+                *"import huggingface_hub"*) exit 0 ;;
+              esac
+            fi
+            if [ "$1" = "-m" ] && [ "$2" = "pip" ]; then
+              printf '%s\\n' "$*" >> "$PIP_LOG"
+              exit 0
+            fi
+            case "$1" in
+              *mtp_qwen4_rt.py)
+                printf '%s\\n' "$*" >> "$TOOL_LOG"
+                exec "$REAL_PYTHON" "$FAKE_PUBLISH" "$@" ;;
+              *.py) printf '%s\\n' "$*" >> "$TOOL_LOG"; exit 0 ;;
+            esac
+            exec "$REAL_PYTHON" "$@"
+        """)
+        return publish
 
     def reap(self, proc):
         if proc.poll() is None:
@@ -409,6 +494,8 @@ class LauncherTests(unittest.TestCase):
         result = self.run_script("--update", stdin="n\n")
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn("local changes", result.stdout)
+        # The user is not told to stash for a model upgrade: --build-only prepares and migrates without a git sync.
+        self.assertIn("--build-only", result.stdout)
 
     def test_update_refuses_a_non_fast_forward(self):
         self.prepare_all()
@@ -423,6 +510,67 @@ class LauncherTests(unittest.TestCase):
         result = self.run_script("--update", stdin="n\n")
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn("upstream", result.stdout)
+        # Upgrading the model must not require binding an upstream: say what does work without a git sync.
+        self.assertIn("--build-only", result.stdout)
+
+    def test_update_hands_off_to_the_target_commit_rules(self):
+        # The verdicts used to be computed before the merge. A fast-forward that tightens the completion rules then
+        # kept the pre-merge MTP_OK, and a runtime the new rules reject was still served. The runner must hand the
+        # rest of the run to the target commit's copy, which re-judges the artifacts, and report success only when
+        # the real state is correct.
+        self.prepare_all()
+        self.legacy_mtp()
+        publish = self.publishing_converter()
+        executable(self.root / "build-q4lite/strata", "#!/usr/bin/env bash\nexit 0\n")
+        self.make_checkout(runner=schema1_runner())
+        sha = self.advance_remote(runner=(REPO / "qwen4-run.sh").read_text(encoding="utf-8"))
+        result = self.run_script("--update", stdin="n\n")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(self.git("rev-parse", "HEAD").stdout.strip(), sha)
+        self.assertIn("mtp_qwen4_rt.py", self.tool_log.read_text())
+        record = json.loads((self.pack / "mtp-rt/complete.json").read_text(encoding="utf-8"))
+        self.assertEqual(record["schema"], 2)
+        self.assertIs(record["trunk_vocab"], True)
+        self.assertTrue(publish.exists())
+        # one sync, one handoff, one restart question: no second fetch, no recursion, no double prompt
+        self.assertEqual(result.stdout.count("Updating this checkout (fast-forward only)"), 1)
+        self.assertEqual(result.stdout.count("Start or restart the service now?"), 1)
+        self.assertEqual(result.stdout.count(" -> "), 1)
+        self.assertIn("Not started", result.stdout)
+
+    def test_update_without_a_move_keeps_the_current_verdicts(self):
+        # Nothing changed on disk, so the running copy IS the target: no handoff, and a complete runtime is reused.
+        self.prepare_all()
+        executable(self.root / "build-q4lite/strata", "#!/usr/bin/env bash\nexit 0\n")
+        self.make_checkout()
+        result = self.run_script("--update", stdin="n\n")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("already up to date", result.stdout)
+        self.assertEqual(result.stdout.count("Updating this checkout (fast-forward only)"), 1)
+        self.assertEqual(result.stdout.count("Start or restart the service now?"), 1)
+        logged = self.tool_log.read_text() if self.tool_log.exists() else ""
+        self.assertNotIn("mtp_qwen4_rt.py", logged)
+
+    def test_build_only_migrates_without_an_upstream_and_keeps_local_changes(self):
+        # The dev shape: no tracking upstream and a tracked local edit. --build-only must still migrate the runtime,
+        # and must not touch git or the user's edit.
+        self.prepare_all()
+        self.legacy_mtp()
+        self.publishing_converter()
+        executable(self.root / "build-q4lite/strata", "#!/usr/bin/env bash\nexit 0\n")
+        self.make_checkout(upstream=False)
+        models = self.root / "terminal/models.json"
+        put(models, b'{"local": "edit"}\n')
+        self.git("add", "terminal/models.json")
+        self.git("commit", "-qm", "a tracked file the user edits")
+        models.write_text('{"local": "edit kept"}\n', encoding="utf-8")
+        result = self.run_script("--build-only", PYTHONOPTIMIZE="1")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        record = json.loads((self.pack / "mtp-rt/complete.json").read_text(encoding="utf-8"))
+        self.assertEqual(record["schema"], 2)
+        self.assertIs(record["trunk_vocab"], True)
+        self.assertEqual(models.read_text(encoding="utf-8"), '{"local": "edit kept"}\n')
+        self.assertEqual(self.git("diff", "--name-only").stdout.strip(), "terminal/models.json")
 
     def test_update_fast_forwards_to_the_remote_commit(self):
         self.prepare_all()
