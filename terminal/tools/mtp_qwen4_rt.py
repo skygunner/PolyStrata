@@ -19,12 +19,22 @@ Dense tensors are Q8_0 (or F32/1-D norms, BF16 for the hyper-connection and inde
 mtp_rt.py writes. The routed experts are the sidecar's Q8_0 gate/up/down, sliced per expert into the native
 `[gate rows | up rows | down rows]` blob - the engine's native expert kernels take Q8_0 unchanged.
 
+The original model's first shard works as a single-source alternative: `Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf`
+embeds the same `blk.40` MTP block, with Q5_K routed experts (17 Q5_K, 11 F32, 2 BF16 tensors). The three routed
+expert tensors are copied verbatim as Q5_K in the same native layout (528 MiB instead of the Q8_0 sidecar's 816 MiB);
+the eight input projections (eh_proj's two halves, four attention, three shared-expert - nine Q8_0 outputs) are
+decoded and requantized to Q8_0, and everything else converts exactly as from the sidecar. No second shard, Q8_0
+sidecar or pre-converted pack is needed. A Q8_0 input keeps its verbatim-copy behavior byte for byte.
+
 The sidecar's top-level `token_embd` and `output` are deliberately NOT copied: the drafter is bound to the trunk's
 weight table and reads both through it (`core/mtp.cpp`), so a second copy here would be VRAM the engine never reads
 (2 x 540,344,320 B for the published 248320 x 2048 Q8_0 pair).
 
     python terminal/tools/mtp_qwen4_rt.py \
         --gguf .../MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf --out .../mtp/rt
+    # or, from the original UD-IQ4_XS first shard alone (Q5_K experts):
+    python terminal/tools/mtp_qwen4_rt.py \
+        --gguf .../UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --out .../mtp/rt-q5
 
 Then run the engine with `--mtp .../mtp/rt --spec 4`.
 """
@@ -88,13 +98,16 @@ def convert(a: argparse.Namespace, work: Path, out: Path) -> int:
     r = gguf.GGUFReader(a.gguf)
     T = {t.name: t for t in r.tensors}
 
-    # The sidecar is a full 41-block file, not a trunk view: its last block is the drafter.
+    # The source is a full 41-block qwen4exp file whose last block is the drafter: either the published MTP sidecar
+    # or the original model's first shard (its blk.40 is the same MTP block). A trunk-only view or a later shard
+    # does not carry blk.40.
     arch = next((str(f.contents()) for f in r.fields.values() if f.name == "general.architecture"), "")
     if arch != "qwen4exp":
-        raise SystemExit(f"expected a qwen4exp sidecar, got {arch!r}")
+        raise SystemExit(f"expected a qwen4exp MTP source (sidecar or original first shard), got {arch!r}")
     for need in (BLOCK + "nextn.eh_proj.weight", BLOCK + "attn_q.weight", BLOCK + "ffn_gate_exps.weight"):
         if need not in T:
-            raise SystemExit(f"the sidecar has no {need}; is this the MTP file rather than the trunk?")
+            raise SystemExit(f"missing {need}; expected the MTP sidecar or the original first shard with the full "
+                             "blk.40 MTP block - a trunk40 view or a later shard does not carry it")
 
     def vals(name: str) -> np.ndarray:
         t = T[name]
@@ -153,15 +166,19 @@ def convert(a: argparse.Namespace, work: Path, out: Path) -> int:
     hc_pair("mlp_hyper_connection", BLOCK + "hc_ffn_down_inject.weight", BLOCK + "hc_ffn_up.weight",
             BLOCK + "hc_ffn_norm.weight", hc)
 
-    # ---- attention projections (Q8_0 in, Q8_0 out) and their norms
+    # ---- attention projections (Q8_0 copied verbatim, Q5_K decoded and requantized) and their norms
     for src, dst in ((BLOCK + "attn_q.weight", "self_attn.q_proj.weight"),
                      (BLOCK + "attn_k.weight", "self_attn.k_proj.weight"),
                      (BLOCK + "attn_v.weight", "self_attn.v_proj.weight"),
                      (BLOCK + "attn_output.weight", "self_attn.o_proj.weight")):
         t = T[src]
-        if int(t.tensor_type) != int(Q.Q8_0):
-            raise SystemExit(f"{src} is {t.tensor_type}, not Q8_0")
-        o.add(dst, "q8_0", int(t.shape[1]), int(t.shape[0]), raw_bytes(src))
+        if t.tensor_type == Q.Q5_K:
+            payload = q8_0(mat(src))
+        elif t.tensor_type == Q.Q8_0:
+            payload = raw_bytes(src)
+        else:
+            raise SystemExit(f"{src}: unsupported projection type {t.tensor_type}, expected Q8_0 or Q5_K")
+        o.add(dst, "q8_0", int(t.shape[1]), int(t.shape[0]), payload)
     for src, dst in ((BLOCK + "attn_q_norm.weight", "self_attn.q_norm.weight"),
                      (BLOCK + "attn_k_norm.weight", "self_attn.k_norm.weight")):
         g = norm_values(src)
@@ -193,9 +210,13 @@ def convert(a: argparse.Namespace, work: Path, out: Path) -> int:
                      (BLOCK + "ffn_up_shexp.weight", "mlp.shared_expert.up_proj.weight"),
                      (BLOCK + "ffn_down_shexp.weight", "mlp.shared_expert.down_proj.weight")):
         t = T[src]
-        if int(t.tensor_type) != int(Q.Q8_0):
-            raise SystemExit(f"{src} is {t.tensor_type}, not Q8_0")
-        o.add(dst, "q8_0", int(t.shape[1]), int(t.shape[0]), raw_bytes(src))
+        if t.tensor_type == Q.Q5_K:
+            payload = q8_0(mat(src))
+        elif t.tensor_type == Q.Q8_0:
+            payload = raw_bytes(src)
+        else:
+            raise SystemExit(f"{src}: unsupported projection type {t.tensor_type}, expected Q8_0 or Q5_K")
+        o.add(dst, "q8_0", int(t.shape[1]), int(t.shape[0]), payload)
     # the runtime reads both of these through bf16(): the router scores and the shared-expert gate are BF16
     rg = mat(BLOCK + "ffn_gate_inp.weight")
     o.add("mlp.gate.weight", "bf16", rg.shape[0], rg.shape[1], bf16(rg))
@@ -204,15 +225,26 @@ def convert(a: argparse.Namespace, work: Path, out: Path) -> int:
 
     dense_bytes = o.close()
 
-    # ---- routed experts: Q8_0 gate/up/down per expert -> the native [gate | up | down] blob
+    # ---- routed experts: gate/up/down per expert -> the native [gate | up | down] blob, quantized bytes verbatim.
+    # Q8_0 (the sidecar) and Q5_K (the original first shard) both ride the engine's native expert kernels unchanged.
     gt, ut, dt = T[BLOCK + "ffn_gate_exps.weight"], T[BLOCK + "ffn_up_exps.weight"], T[BLOCK + "ffn_down_exps.weight"]
     for t, name in ((gt, "gate"), (ut, "up"), (dt, "down")):
-        if int(t.tensor_type) != int(Q.Q8_0):
-            raise SystemExit(f"{name} experts are {t.tensor_type}, not Q8_0")
+        if t.tensor_type not in (Q.Q5_K, Q.Q8_0):
+            raise SystemExit(f"{name} experts are {t.tensor_type}, not Q5_K or Q8_0")
+        if t.tensor_type != gt.tensor_type:
+            raise SystemExit(f"{name} experts are {t.tensor_type} while gate is {gt.tensor_type}; "
+                             "all three routed expert tensors must share one type")
     ne = int(gt.shape[2])
     h, ff = int(gt.shape[0]), int(gt.shape[1])
-    gu_row = (h // 32) * 34
-    d_row = (ff // 32) * 34
+    if tuple(ut.shape) != (h, ff, ne) or tuple(dt.shape) != (ff, h, ne):
+        raise SystemExit(f"inconsistent routed expert shapes: gate {tuple(gt.shape)}, up {tuple(ut.shape)}, "
+                         f"down {tuple(dt.shape)}; expected up (h, ff, ne) and down (ff, h, ne)")
+    block, size = gguf.GGML_QUANT_SIZES[gt.tensor_type]
+    if h % block or ff % block:
+        raise SystemExit(f"expert dimensions must be multiples of the {block}-value quantization block "
+                         f"(n_embd={h}, n_ff={ff})")
+    gu_row = (h // block) * size
+    d_row = (ff // block) * size
     gbytes = np.ascontiguousarray(gt.data).reshape(ne, ff, gu_row)
     ubytes = np.ascontiguousarray(ut.data).reshape(ne, ff, gu_row)
     dbytes = np.ascontiguousarray(dt.data).reshape(ne, h, d_row)
@@ -224,15 +256,15 @@ def convert(a: argparse.Namespace, work: Path, out: Path) -> int:
             f.write(dbytes[e].tobytes())
     (work / "experts.txt").write_text(
         NL.join(["format native",
-                 f"gu_type {int(Q.Q8_0)}",
-                 f"d_type {int(Q.Q8_0)}",
+                 f"gu_type {int(gt.tensor_type)}",
+                 f"d_type {int(dt.tensor_type)}",
                  f"n_expert {ne}",
                  f"n_embd {h}",
                  f"n_ff {ff}",
                  f"blob_bytes {blob}"]) + NL,
         encoding="utf-8")
     print(f"wrote {out}: dense.bin {dense_bytes} B ({len(o.lines)} tensors), experts.bin {ne * blob} B "
-          f"({ne} x {blob} B Q8_0)")
+          f"({ne} x {blob} B {gt.tensor_type.name})")
     return 0
 
 
