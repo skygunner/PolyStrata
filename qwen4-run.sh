@@ -216,8 +216,8 @@ try:
         m.get("schema") == 2,
         m.get("source", {}).get("name") == src.name,
         m.get("source", {}).get("size") == src.stat().st_size,
-        # A record without the indexer marker was written before the drafter's QSA selection existed. Its artifact sizes
-        # are self-consistent, so only the missing marker reveals it: reconvert instead of serving dense attention.
+        # Older converters could write indexer tensors without recording them. Reconvert once to get an explicit
+        # marker for either layout, including sidecars that have no indexer.
         "indexer" in m,
         # A schema-1 runtime still carries the trunk's embedding and head: ~1 GiB of VRAM the engine never reads. Its
         # sizes are self-consistent too, so only the version and this marker reveal it: reconvert, do not serve it.

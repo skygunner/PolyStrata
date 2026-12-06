@@ -261,10 +261,8 @@ class LauncherTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn("mtp_qwen4_rt.py", self.tool_log.read_text())
 
-    def test_mtp_runtime_from_before_the_indexer_is_rebuilt(self):
-        # A drafter converted before the indexer existed is byte-consistent with its own record, so the sizes cannot
-        # tell it apart. Without the marker the launcher must reconvert: serving it would silently keep the dense
-        # attention approximation instead of the drafter's QSA selection.
+    def test_mtp_runtime_without_the_indexer_marker_is_rebuilt(self):
+        # File sizes alone cannot tell whether an older converter included the indexer tensors.
         self.prepare_all()
         rt = self.pack / "mtp-rt"
         record = json.loads((rt / "complete.json").read_text(encoding="utf-8"))

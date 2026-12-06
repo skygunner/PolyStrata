@@ -2,6 +2,8 @@
 
 **English** · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · [Deutsch](README.de.md) · [Français](README.fr.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · [Türkçe](README.tr.md)
 
+**Qwen4-35B-A3B on this fork** — The `qwen4-35b-dev` branch runs the Strata engine with the model’s Q8_0 MTP drafter. See the [setup and upgrade guide](docs/QWEN4.md#quick-start) and the [comparison with upstream](docs/QWEN4_ENGINE_PATHS.md).
+
 <p align="center"><b>Run large AI models on your own PC</b><br>
 Qwen3.8-Flash-Next, Hy4-Flash, GLM 5.3 Flash, DeepSeek V4 Flash, LFM2.5, Flint, Qwen3.6, Clover, Ornith 1.5, Gemma 4, Tiel Coder, MiniCPM-V and Kolibri 1 · free and open source</p>
 

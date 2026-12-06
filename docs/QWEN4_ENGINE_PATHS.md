@@ -143,6 +143,13 @@ directional reference points, not a like-for-like verdict.
   on reference-implementation and same-box A/B evidence ([details](QWEN4.md#two-defaults-measured));
   `--spec-min-p` stays `0.0`.
 
+### Comparing long prompts across repeated runs
+
+For a full prefill comparison, match requests by prompt hash, output length and zero reused tokens (`timings.cache_n == 0`).
+A server kept running between rounds can restore the same prompt from an SSD checkpoint. In the RTX 3080 Ti
+UD-IQ4_XS test, a request labelled “40K first” reused 40,958 of 40,962 tokens in a later round, leaving four to process.
+Report full prefills, cross-round restores and immediate cached repeats separately, with the sample count for each.
+
 ## What would verify the remaining questions
 
 - A cross-route run with the harness pinning sampling and generation length on both stacks, repeated to

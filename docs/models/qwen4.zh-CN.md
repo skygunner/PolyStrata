@@ -10,7 +10,7 @@
 克隆分支后，在仓库根目录执行一条命令即可：
 
 ```sh
-git clone -b qwen4-35b https://github.com/skygunner/PolyStrata.git
+git clone -b qwen4-35b-dev https://github.com/skygunner/PolyStrata.git
 cd PolyStrata
 ./qwen4-run.sh
 ```
@@ -19,17 +19,15 @@ cd PolyStrata
 任何一项不过都在下载/编译之前报错。`--check` 只跑这些检查，不创建任何目录、环境或配置。
 预检通过后按需编译引擎（自动识别显卡架构），安装完整的 `terminal/requirements.txt` 依赖，依次准备四个产物，
 生成运行配置并启动服务。产物只有**完整**才会被复用：打包以最后写入的 `native_experts.txt` 为完成标记，
-草稿运行时以校验过尺寸的 `complete.json` 为准，该记录还写明是否携带草稿层 indexer——缺这个字段的记录早于 indexer，
-会被重转。该记录同样写明 `trunk_vocab`：草稿模型通过绑定的主模型权重表读取 trunk 的 embedding 与 head，
-运行时不再携带这两份副本；schema 为 1、或缺这个标记的记录早于本次去重，会被重转。
+草稿运行时以校验过尺寸的 `complete.json` 为准，其中记录草稿层是否带有 indexer。较早的记录可能缺少
+`indexer` 字段，即使 `dense.txt` 已列出四个 indexer 权重。启动器从 sidecar GGUF 重建旧草稿运行时。
+新记录中的 `trunk_vocab: true` 表示草稿模型共用 trunk 的 embedding 和输出 head。
 上次中断留下的半成品会被重建，不会被当成完成品。
 配置文件原子写入；已有的 shared settings 只补缺省值，不覆盖你自己设过的键。
 
-**升级本次去重之前做好的安装。**只有草稿运行时需要变。`./qwen4-run.sh --build-only` 会重转它，
-trunk 视图、pack 与 profile 原样保留；这个入口不需要 upstream、不做 git 同步，同时也会写入运行配置并填补
-shared settings 的缺省值。跟踪自己远端的干净检出可以用 `--update`：它先快进，再把本次运行交给目标提交的 runner，
-于是产物按新规则判定。想原样保留自己的运行配置，就自己跑 `terminal/tools/mtp_qwen4_rt.py`。
-三条命令、事后核对办法，以及保留旧运行时的 A/B 布局见[技术页](../QWEN4.zh-CN.md#upgrading-an-existing-install)。
+**升级已有 pack。** 在本分支运行 `terminal/tools/mtp_qwen4_rt.py`，从现有 Q8_0 sidecar GGUF 重建 `mtp-rt/` 即可。
+沿用原有 trunk、专家 pack 和 profile。启动器也可以执行这步，运行 `./qwen4-run.sh --build-only`，它还会写入运行配置。
+[升级命令和核对步骤](../QWEN4.zh-CN.md#upgrading-an-existing-install)。
 模型文件还没下载的话用 `./qwen4-run.sh --download`（约 32 GiB）；只想检查机器是否满足条件用 `./qwen4-run.sh --check`。
 启动后在 `http://127.0.0.1:8080/v1` 提供 OpenAI 兼容接口，浏览器打开 `http://127.0.0.1:8080/` 可看监控面板。
 

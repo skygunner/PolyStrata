@@ -11,7 +11,7 @@ RTX 3080 Ti (12 GB).
 One command from the repository root:
 
 ```sh
-git clone -b qwen4-35b https://github.com/skygunner/PolyStrata.git
+git clone -b qwen4-35b-dev https://github.com/skygunner/PolyStrata.git
 cd PolyStrata
 ./qwen4-run.sh
 ```
@@ -24,19 +24,15 @@ preflight it builds the engine if needed (the CUDA architecture is detected from
 
 Artifacts are reused only when they are **complete**: the pack's completion marker `native_experts.txt` is written
 last, and the drafter runtime carries a size-checked `complete.json` that also states whether the drafter's indexer is
-present — a record without that field predates the indexer and is reconverted. The record also states `trunk_vocab`:
-the drafter reads the trunk's embedding and head through the weight table it is bound to, so its runtime carries no
-second copy of either; a schema-1 record, or one without that marker, predates the deduplication and is reconverted.
+present. An older record can omit the `indexer` field even when its `dense.txt` lists all four indexer weights.
+The launcher rebuilds old runtimes from the sidecar GGUF. The new record has `trunk_vocab: true` because the drafter
+shares the trunk's embedding and output head.
 A half-written artifact from an interrupted run is rebuilt, never served. The config is written atomically, and an
 existing shared-settings file is merged — your keys are kept, only missing defaults are filled in.
 
-**Upgrading an install made before the deduplication.** Only the drafter runtime changes. `./qwen4-run.sh --build-only`
-reconverts it and leaves the trunk view, pack and profile alone; it needs no upstream and no git sync, and it also
-writes the run config and fills missing shared-settings defaults. A clean checkout that tracks your own remote can use
-`--update`, which fast-forwards and then hands the run to the target commit's runner so the artifacts are judged by the
-new rules. To keep your run config exactly as it is, run `terminal/tools/mtp_qwen4_rt.py` yourself. The three commands,
-the check to run afterwards and an A/B layout that keeps the old runtime:
-[the technical page](../QWEN4.md#upgrading-an-existing-install).
+**Upgrading an existing pack.** From this branch, rebuild just `mtp-rt/` from your existing Q8_0 sidecar GGUF with
+`terminal/tools/mtp_qwen4_rt.py`. This reuses your trunk, expert pack and profile. The launcher can do this with
+`./qwen4-run.sh --build-only`, which also writes the run config. [Upgrade commands and checks](../QWEN4.md#upgrading-an-existing-install).
 
 If the model files are not on disk yet, use `./qwen4-run.sh --download` (about 32 GiB). Once running, the OpenAI-compatible
 API is at `http://127.0.0.1:8080/v1` and the monitoring panel at `http://127.0.0.1:8080/`.

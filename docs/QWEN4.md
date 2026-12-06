@@ -110,12 +110,11 @@ the engine build targets the detected compute capability (`QWEN4_CUDA_ARCH` over
 
 Artifacts are reused only when they are **complete**: the pack needs `native_experts.txt`, its completion marker,
 which `iq_pack.py` publishes last, after every selected expert artifact; the MTP runtime needs `complete.json`, a
-size-checked record of all four files that also states whether the runtime carries the drafter's indexer. A record
-without that field predates the indexer and is reconverted: its sizes are self-consistent, so they alone cannot reveal
-the missing tensors, and serving it would silently keep the dense-attention approximation. The record also states
-`trunk_vocab`: the drafter reads the trunk's embedding and head through the weight table it is bound to, so its runtime
-must not carry a second copy of either. A schema-1 record, or one without that marker, predates the deduplication and
-is reconverted: it still holds both copies, 1,030.6 MiB of VRAM the engine never reads. A half-written pack or
+size-checked record of all four files. Older records can omit the `indexer` field even when the weights are present.
+Check `dense.txt` for all four indexer tensors (`indexer.{q_proj,k_proj,q_norm,k_norm}.weight`) or look for
+`the draft layer's indexer` in the engine startup log. The launcher rebuilds an old runtime with a schema-2 record
+that includes `indexer` and `trunk_vocab: true`. The latter means the drafter uses the trunk's embedding and output
+head without storing a second copy of those weights. A half-written pack or
 drafter from an interrupted run is rebuilt, not served.
 The run config is written atomically (temporary file, then rename), and an existing `*.shared-settings.json` is merged:
 your keys are kept, only missing defaults are filled in.
@@ -177,13 +176,12 @@ cmake --build build-q4lite --target strata -j"$(nproc)"
 
 A drafter runtime prepared before the deduplication carries `token_embd.weight` and `output.weight` in `dense.bin`. The
 loader never reads those copies — it takes the embedding and head from the trunk weight table it is bound to — so they
-are only VRAM. Measured on the UD-IQ4_XS sidecar: `dense.bin` went from 1,151,024,128 to 70,335,488 bytes, 1,030.625 MiB
+are only VRAM. With the Q8_0 sidecar and UD-IQ4_XS trunk on the RTX 3080 Ti (12 GB): `dense.bin` went from 1,151,024,128 to 70,335,488 bytes, 1,030.625 MiB
 saved; at the same config and prompt the automatic expert budget raised initial residency from 3,307 to 3,941 (3,089 →
 3,723 after KV growth), 634 more experts. The rest of the drafter keeps its bytes.
 
-Only the drafter runtime changes. The trunk view, the native pack, the expert profile and the published GGUF files are
-used as they are; nothing else is rebuilt and the main model is not copied again. Pick the entry that matches your
-checkout — all three end at the same check.
+To upgrade an existing pack, use the updated converter to rebuild only `mtp-rt/` from the Q8_0 sidecar GGUF (step 4
+above). Keep the trunk view, native pack and expert profile. The launcher can run this step for you.
 
 **1. This branch, with the new code already in place: `--build-only`.** No git sync is involved, so the branch needs no
 upstream and tracked local changes are left alone. Name your directories explicitly:
@@ -266,7 +264,8 @@ terminal/.venv/bin/python terminal/tools/mtp_qwen4_rt.py \
 # in a copy of your run config: "--mtp", "$P/mtp-rt"  ->  "$P/mtp-rt-dedup"
 ```
 
-The original directory and the original config are the way back to the baseline. Do not copy the main model.
+If the original config has a sibling `<name>.shared-settings.json`, copy it under the test config's name before
+starting the server so both use the same settings. Use the original config again to switch back.
 
 **Retrying a failed conversion.** The tool removes the old `complete.json` before it starts, converts into a temporary
 directory beside the output, and publishes the four artifacts and the record by rename only after the conversion
@@ -634,8 +633,8 @@ cd terminal
 | `test_make_profile.py` | `--n-layer` and the unchanged 48-layer default; the full 40-layer CLI path with its re-read verification. |
 | `test_qwen4_intake.py` | A `pre="qwen4"` set builds and probes (case A); the drafter report points at `tools/mtp_qwen4_rt.py` for Qwen4 and keeps `tools/mtp_pack.py` for Flash-Next. |
 | `test_iq_pack.py` | `native_experts.txt` is published last: an interrupted run leaves no completion marker, a resume does not depend on it, and a complete old pack survives a later interrupted index write. |
-| `test_mtp_qwen4_rt.py` | The four drafter artifacts are published only after a successful conversion, with a size-checked `complete.json`; a failed run keeps the previous set. The indexer tensors convert with their real kinds, rows and byte-exact payloads; `--plus-one-norms` reaches the indexer norms; an older sidecar without an indexer still converts and carries none of those tensors; the completion record reports the indexer's presence in both directions. The trunk's `token_embd.weight` and `output.weight` are not copied into the runtime, the blob ends with the last computed tensor, every retained tensor keeps its place and byte-exact payload, the routed experts are untouched, and the completion record marks the deduplicated layout with and without an indexer. |
-| `test_qwen4_run.py` | The launcher, offline with fake hardware and tools: `--check` changes nothing, free VRAM and a busy port are refused before preparation, the build uses the detected architecture and the full requirements, incomplete packs/drafters are rebuilt, a drafter record predating the indexer is reconverted while a current one is reused, and shared settings are merged without losing user keys. Against a temporary local bare remote: an `--update` that fast-forwards across a change of completion rules hands the run to the target commit's runner, which reconverts the stale runtime and asks about a restart exactly once; an `--update` with nothing to move keeps the current verdicts and does not hand off; `--build-only` migrates a schema-1 runtime with no upstream configured and tracked local changes present, leaves the trunk/pack/profile alone, and a second run rewrites none of the five drafter files. The refusals (no upstream, tracked dirty tree) point at `--build-only` instead of asking for a stash. |
+| `test_mtp_qwen4_rt.py` | The four drafter artifacts are published only after a successful conversion, with a size-checked `complete.json`; a conversion failure keeps previously written data files and clears the completion record. The indexer tensors convert with their real kinds, rows and byte-exact payloads; `--plus-one-norms` reaches the indexer norms; an older sidecar without an indexer still converts and carries none of those tensors; the completion record reports the indexer's presence in both directions. The trunk's `token_embd.weight` and `output.weight` are not copied into the runtime, the blob ends with the last computed tensor, all retained tensors keep their order and selected payloads are checked byte for byte, the routed experts are untouched, and the completion record marks the deduplicated layout with and without an indexer. |
+| `test_qwen4_run.py` | The launcher, offline with fake hardware and tools: `--check` changes nothing, free VRAM and a busy port are refused before preparation, the build uses the detected architecture and the full requirements, incomplete packs/drafters are rebuilt, a drafter runtime with no `indexer` field in its record is reconverted while a current one is reused, and shared settings are merged without losing user keys. Against a temporary local bare remote: an `--update` that fast-forwards across a change of completion rules hands the run to the target commit's runner, which reconverts the stale runtime and asks about a restart exactly once; an `--update` with nothing to move keeps the current verdicts and does not hand off; `--build-only` migrates a schema-1 runtime with no upstream configured and tracked local changes present, leaves the trunk/pack/profile alone, and a second run rewrites none of the five drafter files. The refusals (no upstream, tracked dirty tree) point at `--build-only` instead of asking for a stash. |
 
 The serving changes have their own regressions — `serve.test_effort_paths` and `serve.test_model_card_sampling`
 (34 tests: the Qwen4 effort dialect on all three API paths, config/shared/settings, and the Qwen4+MTP model-card

@@ -98,10 +98,10 @@ Python 环境安装完整的 `terminal/requirements.txt`（转换工具需要 `r
 
 产物只有**完整**才会被复用：pack 需要 `native_experts.txt`——它的完成标记，由 `iq_pack.py` 在所有选定专家产物之后
 最后发布；MTP 运行时需要 `complete.json`——一份对全部四个文件做过尺寸校验的记录，并写明该运行时是否携带草稿层的
-indexer。缺这个字段的记录早于 indexer，会被重转：它的尺寸自洽，单看尺寸发现不了张量缺失，直接拿去服务就会静默
-退回稠密注意力近似。该记录还写明 `trunk_vocab`：草稿模型通过绑定的主模型权重表读取 trunk 的 embedding 与 head，
-所以它的运行时不应再携带这两份副本。schema 为 1、或缺这个标记的记录早于本次去重，会被重转：它仍带着两份副本，
-即 1,030.6 MiB 引擎根本不会读取的显存。中断运行留下的半成品 pack 或草稿模型会被重建，而不是被拿去服务。运行配置原子写入（先临时文件，再改名），已有的 `*.shared-settings.json`
+indexer。较早的记录可能缺少 `indexer` 字段，即使运行时已经有这组权重。可在 `dense.txt` 核对四个张量
+（`indexer.{q_proj,k_proj,q_norm,k_norm}.weight`），或在引擎启动日志中查找 `the draft layer's indexer`。
+启动器会重建旧草稿运行时，生成包含 `indexer` 和 `trunk_vocab: true` 的 schema 2 记录。后一个标记表示草稿模型
+共用 trunk 的 embedding 和输出 head，草稿运行时省去了这两份副本。中断运行留下的半成品 pack 或草稿模型会被重建，而不是被拿去服务。运行配置原子写入（先临时文件，再改名），已有的 `*.shared-settings.json`
 会被合并：保留你的键，只填补缺失的默认值。
 
 四个步骤，然后运行。`M` 是模型目录，`P` 是 pack 目录。第 1 步会自行创建输出目录，
@@ -161,12 +161,12 @@ cmake --build build-q4lite --target strata -j"$(nproc)"
 <a id="upgrading-an-existing-install"></a>
 
 本次去重之前准备的草稿运行时，在 `dense.bin` 里带着 `token_embd.weight` 与 `output.weight`。加载器从不读这两份副本——
-它通过绑定的主模型权重表取 embedding 与 head——所以它们只是显存。在 UD-IQ4_XS sidecar 上实测：`dense.bin` 从
+它通过绑定的主模型权重表取 embedding 与 head——所以它们只是显存。在 RTX 3080 Ti（12 GB）上搭配 Q8_0 sidecar 与 UD-IQ4_XS trunk 实测：`dense.bin` 从
 1,151,024,128 字节降到 70,335,488 字节，省 1,030.625 MiB；同一配置同一提示词下自动专家预算把初始驻留从 3,307 提到
 3,941（KV 增长后 3,089 → 3,723），即多 634 个专家。草稿模型其余部分保持原有字节。
 
-只有草稿运行时需要变。trunk 视图、native pack、专家 profile 与出版的 GGUF 文件都原样可用，其余不必重建，
-主模型也不用再复制一份。按你的检出情况选一个入口——三条路径最后都做同一个核对。
+升级已有 pack 时，用新版转换器从现有 Q8_0 sidecar GGUF 重建 `mtp-rt/` 即可（上面的第 4 步）。
+沿用原有 trunk 视图、native pack 和专家 profile。也可以交给启动器执行。
 
 **1. 本分支、新代码已就位：`--build-only`。**不涉及任何 git 同步，所以分支不需要 upstream，
 已跟踪文件的本地改动也原样保留。显式指名你的目录：
@@ -245,7 +245,8 @@ terminal/.venv/bin/python terminal/tools/mtp_qwen4_rt.py \
 # 在运行配置的副本里： "--mtp", "$P/mtp-rt"  ->  "$P/mtp-rt-dedup"
 ```
 
-原目录与原配置就是回到基线的办法。不要复制整个主模型。
+如果原配置旁有 `<配置名>.shared-settings.json`，启动服务前将它按测试配置名复制一份，确保两边的设置一致。
+重新使用原配置即可切回基线。
 
 **转换失败后如何重试。**工具一开始就移除旧的 `complete.json`，在输出目录旁的临时目录里转换，
 成功后才用 rename 发布四个产物与记录。所以失败的运行**不留完成记录**——旧的 `complete.json` 不会被保留——
@@ -590,8 +591,8 @@ cd terminal
 | `test_make_profile.py` | `--n-layer` 与不变的 48 层默认；完整 40 层 CLI 路径及其重读校验。 |
 | `test_qwen4_intake.py` | `pre="qwen4"` 集合能构建并探测（用例 A）；草稿模型报告对 Qwen4 指向 `tools/mtp_qwen4_rt.py`，对 Flash-Next 保留 `tools/mtp_pack.py`。 |
 | `test_iq_pack.py` | `native_experts.txt` 最后发布：中断的运行不留完成标记，续跑不依赖它，完整的旧 pack 能在之后中断的索引写入中幸存。 |
-| `test_mtp_qwen4_rt.py` | 四个草稿产物只在转换成功后发布，附带尺寸校验过的 `complete.json`；失败的运行保留先前产物集。indexer 张量按其真实 kind、行数与逐字节精确的载荷转换；`--plus-one-norms` 覆盖 indexer norm；没有 indexer 的旧 sidecar 仍能转换，且不携带任何此类张量；完成记录在两种情形下都如实写明 indexer 是否存在。trunk 的 `token_embd.weight` 与 `output.weight` 不被复制进运行时，二进制 blob 以最后一个参与计算的张量结尾，每个保留张量的位置与逐字节载荷不变，路由专家不受影响，完成记录在有无 indexer 两种情形下都标明已去重的布局。 |
-| `test_qwen4_run.py` | 启动器，用假硬件与工具离线运行：`--check` 什么都不改，空闲显存不足与端口被占在准备之前被拒绝，构建使用检测到的架构与完整 requirements，不完整的 pack/草稿模型被重建，早于 indexer 的草稿记录被重转而当前记录被复用，shared settings 合并不丢用户键。对着临时本地 bare 远端：跨越完成条件变更的 `--update` 快进后把本次运行交给目标提交的 runner，由它重转旧运行时并且只询问一次重启；无可快进时 `--update` 沿用当前判定、不做交接；没有配置 upstream 且已跟踪文件有本地改动时，`--build-only` 仍能迁移 schema-1 运行时，trunk/pack/profile 不被重建，再跑一次五个草稿文件都不重写。拒绝提示（无 upstream、脏树）指向 `--build-only`，而不是要求 stash。 |
+| `test_mtp_qwen4_rt.py` | 四个草稿产物只在转换成功后发布，附带尺寸校验过的 `complete.json`；转换失败时保留已有数据文件，并清除完成记录。indexer 张量按其真实 kind、行数与逐字节精确的载荷转换；`--plus-one-norms` 覆盖 indexer norm；没有 indexer 的旧 sidecar 仍能转换，且不携带任何此类张量；完成记录在两种情形下都如实写明 indexer 是否存在。trunk 的 `token_embd.weight` 与 `output.weight` 不被复制进运行时，二进制 blob 以最后一个参与计算的张量结尾，检查全部保留张量的顺序，并抽取载荷逐字节核对，路由专家不受影响，完成记录在有无 indexer 两种情形下都标明已去重的布局。 |
+| `test_qwen4_run.py` | 启动器，用假硬件与工具离线运行：`--check` 什么都不改，空闲显存不足与端口被占在准备之前被拒绝，构建使用检测到的架构与完整 requirements，不完整的 pack/草稿模型被重建，完成记录缺少 `indexer` 字段时重转草稿运行时而当前记录被复用，shared settings 合并不丢用户键。对着临时本地 bare 远端：跨越完成条件变更的 `--update` 快进后把本次运行交给目标提交的 runner，由它重转旧运行时并且只询问一次重启；无可快进时 `--update` 沿用当前判定、不做交接；没有配置 upstream 且已跟踪文件有本地改动时，`--build-only` 仍能迁移 schema-1 运行时，trunk/pack/profile 不被重建，再跑一次五个草稿文件都不重写。拒绝提示（无 upstream、脏树）指向 `--build-only`，而不是要求 stash。 |
 
 服务侧改动有自己的回归测试——`serve.test_effort_paths` 与 `serve.test_model_card_sampling`
 （34 个测试：三条 API 路径上的 Qwen4 effort 方言，config/shared/settings，以及带显式覆盖的 Qwen4+MTP
