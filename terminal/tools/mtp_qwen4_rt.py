@@ -19,6 +19,10 @@ Dense tensors are Q8_0 (or F32/1-D norms, BF16 for the hyper-connection and inde
 mtp_rt.py writes. The routed experts are the sidecar's Q8_0 gate/up/down, sliced per expert into the native
 `[gate rows | up rows | down rows]` blob - the engine's native expert kernels take Q8_0 unchanged.
 
+The sidecar's top-level `token_embd` and `output` are deliberately NOT copied: the drafter is bound to the trunk's
+weight table and reads both through it (`core/mtp.cpp`), so a second copy here would be VRAM the engine never reads
+(2 x 540,344,320 B for the published 248320 x 2048 Q8_0 pair).
+
     python terminal/tools/mtp_qwen4_rt.py \
         --gguf .../MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf --out .../mtp/rt
 
@@ -198,11 +202,6 @@ def convert(a: argparse.Namespace, work: Path, out: Path) -> int:
     sg = vals(BLOCK + "ffn_gate_inp_shexp.weight")
     o.add("mlp.shared_expert_gate.weight", "bf16", 1, sg.size, bf16(sg))
 
-    # ---- embedding / head
-    for src in ("token_embd.weight", "output.weight"):
-        t = T[src]
-        o.add(src, "q8_0", int(t.shape[1]), int(t.shape[0]), raw_bytes(src))
-
     dense_bytes = o.close()
 
     # ---- routed experts: Q8_0 gate/up/down per expert -> the native [gate | up | down] blob
@@ -256,13 +255,18 @@ def main() -> int:
         sizes = {name: (work / name).stat().st_size for name in ARTIFACTS}
         # Whether this runtime carries the drafter's indexer, read back from the manifest just written. A launcher
         # cannot tell a pre-indexer runtime from a current one by the four artifact sizes: both are self-consistent.
-        indexer = any(line.startswith("indexer.")
-                      for line in (work / "dense.txt").read_text(encoding="utf-8").splitlines())
+        lines = [line.split() for line in (work / "dense.txt").read_text(encoding="utf-8").splitlines() if line.split()]
+        indexer = any(parts[0].startswith("indexer.") for parts in lines)
+        # The vocab layout is self-consistent either way too: a runtime that still carries the trunk's embedding and
+        # head is an older one, wasting ~1 GiB of VRAM. Read the marker back from the manifest, do not assume it.
+        names = {parts[0] for parts in lines}
+        trunk_vocab = not (names & {"token_embd.weight", "output.weight"})
         (work / "complete.json").write_text(json.dumps({
-            "schema": 1,
+            "schema": 2,
             "source": {"name": Path(a.gguf).name, "size": Path(a.gguf).stat().st_size},
             "artifacts": sizes,
             "indexer": indexer,
+            "trunk_vocab": trunk_vocab,
         }, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         for name in ARTIFACTS:
             (work / name).replace(out / name)

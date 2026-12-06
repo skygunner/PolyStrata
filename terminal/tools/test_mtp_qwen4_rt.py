@@ -33,12 +33,58 @@ IDX_Q = (np.arange(64 * 32, dtype=np.float32).reshape(64, 32) - 1024.0) / 512.0
 IDX_K = (np.arange(32 * 32, dtype=np.float32).reshape(32, 32) - 512.0) / 256.0
 IDX_QN = np.linspace(0.5, 1.5, 32, dtype=np.float32)
 IDX_KN = np.linspace(1.5, 0.5, 32, dtype=np.float32)
+# The fixture's eh_proj: distinctive values, so the two requantized halves can be checked byte for byte.
+EH = (np.arange(32 * 64, dtype=np.float32).reshape(32, 64) - 1024.0) / 4096.0
+
+# Every tensor the drafter computes with, in publication order. The trunk's embedding and head are deliberately
+# absent: core/mtp.cpp reads both through the trunk weight table it is bound to, so a copy inside the drafter
+# runtime is VRAM the engine never reads (2 x 540,344,320 B on the published sidecar).
+RETAINED = (
+    "fc_embedding.weight",
+    "fc_hidden.weight",
+    "pre_fc_norm_embedding.weight",
+    "pre_fc_norm_hidden.weight",
+    "hyper_connection_mixer.input_mix_weight_down.weight",
+    "hyper_connection_mixer.input_mix_weight_up.weight",
+    "hyper_connection_mixer.hc_norm.weight",
+    "attn_hyper_connection.input_mix_weight_down.weight",
+    "attn_hyper_connection.block_inject_weight.weight",
+    "attn_hyper_connection.input_mix_weight_up.weight",
+    "attn_hyper_connection.hc_norm.weight",
+    "mlp_hyper_connection.input_mix_weight_down.weight",
+    "mlp_hyper_connection.block_inject_weight.weight",
+    "mlp_hyper_connection.input_mix_weight_up.weight",
+    "mlp_hyper_connection.hc_norm.weight",
+    "self_attn.q_proj.weight",
+    "self_attn.k_proj.weight",
+    "self_attn.v_proj.weight",
+    "self_attn.o_proj.weight",
+    "self_attn.q_norm.weight",
+    "self_attn.k_norm.weight",
+    "indexer.q_proj.weight",
+    "indexer.k_proj.weight",
+    "indexer.q_norm.weight",
+    "indexer.k_norm.weight",
+    "mlp.shared_expert.gate_proj.weight",
+    "mlp.shared_expert.up_proj.weight",
+    "mlp.shared_expert.down_proj.weight",
+    "mlp.gate.weight",
+    "mlp.shared_expert_gate.weight",
+)
+VOCAB = ("token_embd.weight", "output.weight")
+
+
+def q8_bytes(name: str, shape: tuple[int, ...]) -> np.ndarray:
+    """The fixture's raw Q8_0 payload: a name-derived pattern, so verbatim-copied tensors can be checked byte for byte."""
+    raw_shape = (*shape[:-1], (shape[-1] // 32) * 34)
+    n = int(np.prod(raw_shape))
+    seed = sum(name.encode()) % 251
+    return ((np.arange(n, dtype=np.uint32) * 37 + seed) % 256).astype(np.uint8).reshape(raw_shape)
 
 
 def q8(path_writer, name: str, shape: tuple[int, ...]) -> None:
     """Add raw Q8_0 data; numpy's last dimension holds 34 bytes per 32-value row."""
-    raw_shape = (*shape[:-1], (shape[-1] // 32) * 34)
-    path_writer.add_tensor(name, np.zeros(raw_shape, dtype=np.uint8), raw_dtype=Q.Q8_0)
+    path_writer.add_tensor(name, q8_bytes(name, shape), raw_dtype=Q.Q8_0)
 
 
 def write_sidecar(path: Path, bad_down: bool = False, indexer: bool = True) -> None:
@@ -53,7 +99,7 @@ def write_sidecar(path: Path, bad_down: bool = False, indexer: bool = True) -> N
     def f32v(name: str, values: np.ndarray) -> None:
         w.add_tensor(name, np.ascontiguousarray(values, dtype=np.float32))
 
-    f32(BLOCK + "nextn.eh_proj.weight", (32, 64))
+    f32v(BLOCK + "nextn.eh_proj.weight", EH)
     for name in ("nextn.enorm.weight", "nextn.hnorm.weight", "nextn.hc_head_norm.weight",
                  "hc_attn_norm.weight", "hc_ffn_norm.weight", "attn_q_norm.weight", "attn_k_norm.weight",
                  "ffn_gate_inp_shexp.weight"):
@@ -110,7 +156,8 @@ class AtomicPublicationTests(unittest.TestCase):
             for name in ARTIFACTS:
                 self.assertGreater((out / name).stat().st_size, 0)
             complete = json.loads((out / "complete.json").read_text(encoding="utf-8"))
-            self.assertEqual(complete["schema"], 1)
+            self.assertEqual(complete["schema"], 2)
+            self.assertIs(complete["trunk_vocab"], True)
             self.assertEqual(complete["source"], {"name": src.name, "size": src.stat().st_size})
             self.assertEqual(complete["artifacts"], {name: (out / name).stat().st_size for name in ARTIFACTS})
             self.assertIs(complete["indexer"], True)
@@ -184,6 +231,84 @@ class IndexerConversionTests(unittest.TestCase):
                 self.assertNotIn(name, entries)
             complete = json.loads((out / "complete.json").read_text(encoding="utf-8"))
             self.assertIs(complete["indexer"], False)
+
+
+class TrunkVocabTests(unittest.TestCase):
+    """The drafter binds the trunk's embedding and head, so its runtime must not carry a second copy of either."""
+
+    def ordered_names(self, out: Path) -> list[str]:
+        return [line.split()[0] for line in (out / "dense.txt").read_text(encoding="utf-8").splitlines()]
+
+    def test_the_runtime_does_not_carry_the_trunks_vocab(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src, out = root / "mtp.gguf", root / "rt"
+            write_sidecar(src)
+            self.assertEqual(run(src, out), 0)
+            entries = dense_entries(out)
+            for name in VOCAB:
+                self.assertNotIn(name, entries, f"{name} belongs to the trunk; the drafter must not duplicate it")
+            # dropping the manifest entries alone would leave the payload behind: the blob must end with the last
+            # computed tensor, with no trailing vocab bytes.
+            end = max(off + nbytes for _, _, _, off, nbytes in entries.values())
+            self.assertEqual((out / "dense.bin").stat().st_size, end)
+
+    def test_every_computed_tensor_keeps_its_place_and_bytes(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src, out = root / "mtp.gguf", root / "rt"
+            write_sidecar(src)
+            self.assertEqual(run(src, out), 0)
+            self.assertEqual(self.ordered_names(out), list(RETAINED))
+            entries, blob = dense_entries(out), (out / "dense.bin").read_bytes()
+            expected = {
+                "fc_embedding.weight": MTP.q8_0(EH[:, :32]),
+                "fc_hidden.weight": MTP.q8_0(EH[:, 32:]),
+                "self_attn.o_proj.weight": q8_bytes(BLOCK + "attn_output.weight", (32, 32)).tobytes(),
+                "mlp.shared_expert.down_proj.weight": q8_bytes(BLOCK + "ffn_down_shexp.weight", (32, 32)).tobytes(),
+            }
+            for name, raw in expected.items():
+                _, _, _, off, nbytes = entries[name]
+                self.assertEqual(nbytes, len(raw), name)
+                self.assertEqual(blob[off:off + nbytes], raw, name)
+
+    def test_the_routed_experts_are_untouched(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src, out = root / "mtp.gguf", root / "rt"
+            write_sidecar(src)
+            self.assertEqual(run(src, out), 0)
+            g = q8_bytes(BLOCK + "ffn_gate_exps.weight", (2, 32, 32))
+            u = q8_bytes(BLOCK + "ffn_up_exps.weight", (2, 32, 32))
+            d = q8_bytes(BLOCK + "ffn_down_exps.weight", (2, 32, 32))
+            want = b"".join(g[e].tobytes() + u[e].tobytes() + d[e].tobytes() for e in range(2))
+            self.assertEqual((out / "experts.bin").read_bytes(), want)
+
+    def test_the_completion_record_marks_the_trunk_vocab(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src, out = root / "mtp.gguf", root / "rt"
+            write_sidecar(src)
+            self.assertEqual(run(src, out), 0)
+            complete = json.loads((out / "complete.json").read_text(encoding="utf-8"))
+            # A launcher cannot tell a deduplicated runtime from an older one by the four artifact sizes: both are
+            # self-consistent. The version and the marker read back from dense.txt are what reveal the layout.
+            self.assertEqual(complete["schema"], 2)
+            self.assertIs(complete["trunk_vocab"], True)
+
+    def test_a_sidecar_without_an_indexer_still_drops_the_vocab(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src, out = root / "mtp.gguf", root / "rt"
+            write_sidecar(src, indexer=False)
+            self.assertEqual(run(src, out), 0)
+            self.assertEqual(self.ordered_names(out), [n for n in RETAINED if not n.startswith("indexer.")])
+            entries = dense_entries(out)
+            for name in VOCAB:
+                self.assertNotIn(name, entries)
+            complete = json.loads((out / "complete.json").read_text(encoding="utf-8"))
+            self.assertIs(complete["indexer"], False)
+            self.assertIs(complete["trunk_vocab"], True)
 
 
 if __name__ == "__main__":
