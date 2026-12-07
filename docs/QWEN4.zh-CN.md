@@ -130,7 +130,7 @@ python terminal/tools/mtp_qwen4_rt.py \
     --gguf "$M/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf" --out "$P/mtp-rt-q5"
 ```
 
-然后：
+如果选了第 4b 步，下面的命令用 `--mtp "$P/mtp-rt-q5"`。默认 Q8 草稿的命令如下：
 
 ```sh
 T="$M/trunk40/Qwen4-35B-A3B-UD-IQ4_XS-trunk40.gguf"
@@ -173,11 +173,23 @@ cmake --build build-q4lite --target strata -j"$(nproc)"
 升级已有 pack 时，用新版转换器从现有 Q8_0 sidecar GGUF 重建 `mtp-rt/` 即可（上面的第 4 步）。
 沿用原有 trunk 视图、native pack 和专家 profile。也可以交给启动器执行。
 
-**单源 Q5 草稿。**转换器也接受原始 UD-IQ4_XS **第一分片**作为唯一输入（第 4b 步）：blk.40 路由专家保留存储的
-Q5_K 字节（553,648,128 B，528 MiB，Q8_0 sidecar 为 816 MiB）；9 个注意力/shared 投影重新量化为同一套 Q8_0
-`dense.bin` 布局（70,335,488 B，与 sidecar 转换逐字节相同）；4 个 indexer 权重与 6 个 BF16 超连接矩阵原样保留。
-把 `--mtp` 指向新目录即可，运行配置其余部分不变。Q8_0 sidecar 仍是默认来源。后续分片与 trunk 视图不含
-blk.40，会被拒绝并给出该原因。
+**单源 Q5 草稿。** 按第 4b 步从原始 UD-IQ4_XS 第一分片生成 `$P/mtp-rt-q5`。256 个路由专家保留原始 Q5_K 字节（528 MiB）。
+转换器写出 9 个 Q8_0 投影，将 6 个超连接源矩阵转为 BF16。dense 文件与 Q8 sidecar 转换产物的布局和大小相同
+（70,335,488 字节）。30 个张量中有 13 个逐字节一致，包括全部 4 个 indexer 张量，其余 17 个有差异。
+
+在一张 RTX 3080 Ti（12 GB）上，服务模式的 Q5 草稿层占 619 MiB，去重 Q8 占 907 MiB。
+自动驻留由 3,941 个专家槽增至 4,118 个。实际 decode 速度随请求而变。
+
+要用 Q5 提供服务，把 `terminal/strata-qwen4-35b-ud-iq4_xs.json` 复制为 `terminal/qwen4-mtp-q5.json`，
+在副本里把 `--mtp` 后面的参数改为 `mtp-rt-q5` 的**绝对路径**。如果原配置旁有同名的
+`.shared-settings.json`，也复制一份为 `terminal/qwen4-mtp-q5.shared-settings.json`。用副本直接启动：
+
+```sh
+cd terminal
+.venv/bin/python -m serve.server --engine strata --config qwen4-mtp-q5.json --host 127.0.0.1 --port 8080
+```
+
+启动日志应显示 `native Q5_K/Q5_K`。常规启动器 `qwen4-run.sh` 每次都会重新生成自己的 Q8 配置。
 
 **1. 本分支、新代码已就位：`--build-only`。**不涉及任何 git 同步，所以分支不需要 upstream，
 已跟踪文件的本地改动也原样保留。显式指名你的目录：
@@ -580,7 +592,7 @@ GGUF 的 `tokenizer.ggml.pre` 是 `qwen4`。它使用与 `qwen35` 相同的预�
   东西报成差异。在 `--expert-cache 3307 --adapt-every 0 --pcie-frac 0.55` 与 `STRATA_PREFILL_CPU_SHARE=0` 下，
   一张 RTX 3080 Ti 上串行跑旧/新/新/旧四轮，每轮都是 MTP 58/70、71 个窗口，四份完整窗口文件逐字节相同。
   这个开关是配置受控时的细粒度诊断手段，不是通用的相等性判据。
-- 文件内嵌 MTP 块与 sidecar 是同一份权重。加载 sidecar（`--mtp`）才启用草稿；trunk 视图有意不携带 `blk.40`。
+- 原始分片和 sidecar 以不同量化格式存储同一个草稿层。用 `--mtp` 指向转好的 Q8 或 Q5 目录即可启用草稿，trunk 视图只包含主模型的 40 层。
 - **草稿模型的 indexer 已实现；快照的一处角落仍是近似。**借用前缀结束在 indexer 块中间，所以那一个池化键
   最多 `idx_block - 1` 个单元从续写位置重建（见上文）。其余都是模型自己的选择。本文每个数字都来自一张 RTX 3080 Ti。
 
@@ -602,7 +614,7 @@ cd terminal
 | `test_make_profile.py` | `--n-layer` 与不变的 48 层默认；完整 40 层 CLI 路径及其重读校验。 |
 | `test_qwen4_intake.py` | `pre="qwen4"` 集合能构建并探测（用例 A）；草稿模型报告对 Qwen4 指向 `tools/mtp_qwen4_rt.py`，对 Flash-Next 保留 `tools/mtp_pack.py`。 |
 | `test_iq_pack.py` | `native_experts.txt` 最后发布：中断的运行不留完成标记，续跑不依赖它，完整的旧 pack 能在之后中断的索引写入中幸存。 |
-| `test_mtp_qwen4_rt.py` | 四个草稿产物只在转换成功后发布，附带尺寸校验过的 `complete.json`；转换失败时保留已有数据文件，并清除完成记录。indexer 张量按其真实 kind、行数与逐字节精确的载荷转换；`--plus-one-norms` 覆盖 indexer norm；没有 indexer 的旧 sidecar 仍能转换，且不携带任何此类张量；完成记录在两种情形下都如实写明 indexer 是否存在。trunk 的 `token_embd.weight` 与 `output.weight` 不被复制进运行时，二进制 blob 以最后一个参与计算的张量结尾，检查全部保留张量的顺序，并抽取载荷逐字节核对，路由专家不受影响，完成记录在有无 indexer 两种情形下都标明已去重的布局。原始第一分片可单源转换：Q5_K 专家逐字节保留、dense 与 sidecar 路径同一套 Q8_0 布局、indexer 与 BF16 超连接矩阵原样保留；后续分片、trunk 视图与不支持的专家类型都会被拒绝并给出具体原因。 |
+| `test_mtp_qwen4_rt.py` | 四个草稿产物只在转换成功后发布，附带尺寸校验过的 `complete.json`；转换失败时保留已有数据文件，并清除完成记录。indexer 张量按其真实 kind、行数与逐字节精确的载荷转换；`--plus-one-norms` 覆盖 indexer norm；没有 indexer 的旧 sidecar 仍能转换，且不携带任何此类张量；完成记录在两种情形下都如实写明 indexer 是否存在。trunk 的 `token_embd.weight` 与 `output.weight` 不被复制进运行时，二进制 blob 以最后一个参与计算的张量结尾，检查全部保留张量的顺序，并抽取载荷逐字节核对，路由专家不受影响，完成记录在有无 indexer 两种情形下都标明已去重的布局。原始第一分片可单源转换：Q5_K 专家逐字节保留、dense 与 sidecar 路径同一套 Q8_0 布局、indexer 保留，Q5_K 超连接矩阵转为 BF16；后续分片、trunk 视图与不支持的专家类型都会被拒绝并给出具体原因。 |
 | `test_qwen4_run.py` | 启动器，用假硬件与工具离线运行：`--check` 什么都不改，空闲显存不足与端口被占在准备之前被拒绝，构建使用检测到的架构与完整 requirements，不完整的 pack/草稿模型被重建，完成记录缺少 `indexer` 字段时重转草稿运行时而当前记录被复用，shared settings 合并不丢用户键。对着临时本地 bare 远端：跨越完成条件变更的 `--update` 快进后把本次运行交给目标提交的 runner，由它重转旧运行时并且只询问一次重启；无可快进时 `--update` 沿用当前判定、不做交接；没有配置 upstream 且已跟踪文件有本地改动时，`--build-only` 仍能迁移 schema-1 运行时，trunk/pack/profile 不被重建，再跑一次五个草稿文件都不重写。拒绝提示（无 upstream、脏树）指向 `--build-only`，而不是要求 stash。 |
 
 服务侧改动有自己的回归测试——`serve.test_effort_paths` 与 `serve.test_model_card_sampling`

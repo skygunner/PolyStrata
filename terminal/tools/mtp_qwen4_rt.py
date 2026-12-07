@@ -22,8 +22,8 @@ mtp_rt.py writes. The routed experts are the sidecar's Q8_0 gate/up/down, sliced
 The original model's first shard works as a single-source alternative: `Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf`
 embeds the same `blk.40` MTP block, with Q5_K routed experts (17 Q5_K, 11 F32, 2 BF16 tensors). The three routed
 expert tensors are copied verbatim as Q5_K in the same native layout (528 MiB instead of the Q8_0 sidecar's 816 MiB);
-the eight input projections (eh_proj's two halves, four attention, three shared-expert - nine Q8_0 outputs) are
-decoded and requantized to Q8_0, and everything else converts exactly as from the sidecar. No second shard, Q8_0
+eight Q5_K matrices (eh_proj, four attention and three shared expert) become nine Q8_0 projections after splitting
+eh_proj. The six hyper-connection source matrices are decoded to BF16. No second shard, Q8_0
 sidecar or pre-converted pack is needed. A Q8_0 input keeps its verbatim-copy behavior byte for byte.
 
 The sidecar's top-level `token_embd` and `output` are deliberately NOT copied: the drafter is bound to the trunk's
@@ -45,6 +45,7 @@ import json
 import sys
 import tempfile
 from pathlib import Path
+from typing import BinaryIO
 
 import numpy as np
 
@@ -73,11 +74,10 @@ def f32(values: np.ndarray) -> bytes:
 
 
 class Out:
-    def __init__(self, path: Path):
-        self.path = path
+    def __init__(self, dense_file: BinaryIO):
+        self.f = dense_file
         self.lines: list[str] = []
         self.off = 0
-        self.f = open(path / "dense.bin", "wb")
 
     def add(self, name: str, kind: str, rows: int, cols: int, raw: bytes) -> None:
         pad = (-self.off) % 256
@@ -88,13 +88,8 @@ class Out:
         self.lines.append(f"{name} {kind} {rows} {cols} {self.off} {len(raw)}")
         self.off += len(raw)
 
-    def close(self) -> int:
-        self.f.close()
-        (self.path / "dense.txt").write_text(NL.join(self.lines) + NL, encoding="utf-8")
-        return self.off
 
-
-def convert(a: argparse.Namespace, work: Path, out: Path) -> int:
+def convert(a: argparse.Namespace, work: Path, out: Path, o: Out) -> int:
     r = gguf.GGUFReader(a.gguf)
     T = {t.name: t for t in r.tensors}
 
@@ -120,14 +115,20 @@ def convert(a: argparse.Namespace, work: Path, out: Path) -> int:
         ne1 = int(t.shape[1]) if len(t.shape) > 1 else 1
         return vals(name).reshape(ne1, ne0)
 
-    def raw_bytes(name: str) -> bytes:
-        return np.ascontiguousarray(T[name].data).tobytes()
+    def add_projection(src: str, dst: str) -> None:
+        t = T[src]
+        if t.tensor_type == Q.Q5_K:
+            payload = q8_0(mat(src))
+        elif t.tensor_type == Q.Q8_0:
+            payload = np.ascontiguousarray(t.data).tobytes()
+        else:
+            raise SystemExit(f"{src}: unsupported projection type {t.tensor_type}, expected Q8_0 or Q5_K")
+        o.add(dst, "q8_0", int(t.shape[1]), int(t.shape[0]), payload)
 
     def norm_values(name: str) -> np.ndarray:
         v = vals(name)
         return v + 1.0 if a.plus_one_norms else v
 
-    o = Out(work)
     # ---- input branches: eh_proj -> fc_embedding | fc_hidden (columns 0..N-1 = embedding, N..2N-1 = hidden)
     eh = mat(BLOCK + "nextn.eh_proj.weight")
     n = eh.shape[0]
@@ -171,14 +172,7 @@ def convert(a: argparse.Namespace, work: Path, out: Path) -> int:
                      (BLOCK + "attn_k.weight", "self_attn.k_proj.weight"),
                      (BLOCK + "attn_v.weight", "self_attn.v_proj.weight"),
                      (BLOCK + "attn_output.weight", "self_attn.o_proj.weight")):
-        t = T[src]
-        if t.tensor_type == Q.Q5_K:
-            payload = q8_0(mat(src))
-        elif t.tensor_type == Q.Q8_0:
-            payload = raw_bytes(src)
-        else:
-            raise SystemExit(f"{src}: unsupported projection type {t.tensor_type}, expected Q8_0 or Q5_K")
-        o.add(dst, "q8_0", int(t.shape[1]), int(t.shape[0]), payload)
+        add_projection(src, dst)
     for src, dst in ((BLOCK + "attn_q_norm.weight", "self_attn.q_norm.weight"),
                      (BLOCK + "attn_k_norm.weight", "self_attn.k_norm.weight")):
         g = norm_values(src)
@@ -209,21 +203,14 @@ def convert(a: argparse.Namespace, work: Path, out: Path) -> int:
     for src, dst in ((BLOCK + "ffn_gate_shexp.weight", "mlp.shared_expert.gate_proj.weight"),
                      (BLOCK + "ffn_up_shexp.weight", "mlp.shared_expert.up_proj.weight"),
                      (BLOCK + "ffn_down_shexp.weight", "mlp.shared_expert.down_proj.weight")):
-        t = T[src]
-        if t.tensor_type == Q.Q5_K:
-            payload = q8_0(mat(src))
-        elif t.tensor_type == Q.Q8_0:
-            payload = raw_bytes(src)
-        else:
-            raise SystemExit(f"{src}: unsupported projection type {t.tensor_type}, expected Q8_0 or Q5_K")
-        o.add(dst, "q8_0", int(t.shape[1]), int(t.shape[0]), payload)
+        add_projection(src, dst)
     # the runtime reads both of these through bf16(): the router scores and the shared-expert gate are BF16
     rg = mat(BLOCK + "ffn_gate_inp.weight")
     o.add("mlp.gate.weight", "bf16", rg.shape[0], rg.shape[1], bf16(rg))
     sg = vals(BLOCK + "ffn_gate_inp_shexp.weight")
     o.add("mlp.shared_expert_gate.weight", "bf16", 1, sg.size, bf16(sg))
 
-    dense_bytes = o.close()
+    (work / "dense.txt").write_text(NL.join(o.lines) + NL, encoding="utf-8")
 
     # ---- routed experts: gate/up/down per expert -> the native [gate | up | down] blob, quantized bytes verbatim.
     # Q8_0 (the sidecar) and Q5_K (the original first shard) both ride the engine's native expert kernels unchanged.
@@ -263,7 +250,7 @@ def convert(a: argparse.Namespace, work: Path, out: Path) -> int:
                  f"n_ff {ff}",
                  f"blob_bytes {blob}"]) + NL,
         encoding="utf-8")
-    print(f"wrote {out}: dense.bin {dense_bytes} B ({len(o.lines)} tensors), experts.bin {ne * blob} B "
+    print(f"wrote {out}: dense.bin {o.off} B ({len(o.lines)} tensors), experts.bin {ne * blob} B "
           f"({ne} x {blob} B {gt.tensor_type.name})")
     return 0
 
@@ -283,7 +270,8 @@ def main() -> int:
     complete.unlink(missing_ok=True)
     with tempfile.TemporaryDirectory(prefix=out.name + ".tmp-", dir=out.parent) as tmp:
         work = Path(tmp)
-        convert(a, work, out)
+        with (work / "dense.bin").open("wb") as dense_file:
+            convert(a, work, out, Out(dense_file))
         sizes = {name: (work / name).stat().st_size for name in ARTIFACTS}
         # Whether this runtime carries the drafter's indexer, read back from the manifest just written. A launcher
         # cannot tell a pre-indexer runtime from a current one by the four artifact sizes: both are self-consistent.

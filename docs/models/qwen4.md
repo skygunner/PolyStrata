@@ -31,10 +31,11 @@ A half-written artifact from an interrupted run is rebuilt, never served. The co
 existing shared-settings file is merged — your keys are kept, only missing defaults are filled in.
 
 **Upgrading an existing pack.** From this branch, rebuild just `mtp-rt/` from your existing Q8_0 sidecar GGUF with
-`terminal/tools/mtp_qwen4_rt.py`. This reuses your trunk, expert pack and profile. The converter also takes the
-original UD-IQ4_XS first shard as a single source (Q5_K experts, 528 MiB instead of 816 MiB); the Q8_0 sidecar stays
-the default. The launcher can do this with
-`./qwen4-run.sh --build-only`, which also writes the run config. [Upgrade commands and checks](../QWEN4.md#upgrading-an-existing-install).
+`terminal/tools/mtp_qwen4_rt.py`. This reuses your trunk, expert pack and profile. The launcher prepares the Q8 runtime with `./qwen4-run.sh --build-only`, which also writes the run config.
+
+**Optional Q5 draft.** Convert the original UD-IQ4_XS first shard, then start the server with a separate config
+pointing `--mtp` at `mtp-rt-q5`. On a 12 GB RTX 3080 Ti this saved 288 MiB of draft-layer VRAM.
+[Conversion and serving commands](../QWEN4.md#upgrading-an-existing-install).
 
 If the model files are not on disk yet, use `./qwen4-run.sh --download` (about 32 GiB). Once running, the OpenAI-compatible
 API is at `http://127.0.0.1:8080/v1` and the monitoring panel at `http://127.0.0.1:8080/`.

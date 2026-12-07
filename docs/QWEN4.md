@@ -145,7 +145,7 @@ python terminal/tools/mtp_qwen4_rt.py \
     --gguf "$M/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf" --out "$P/mtp-rt-q5"
 ```
 
-Then:
+For step 4b, use `--mtp "$P/mtp-rt-q5"` in the command below. For the default Q8 draft, run:
 
 ```sh
 T="$M/trunk40/Qwen4-35B-A3B-UD-IQ4_XS-trunk40.gguf"
@@ -188,12 +188,24 @@ saved; at the same config and prompt the automatic expert budget raised initial 
 To upgrade an existing pack, use the updated converter to rebuild only `mtp-rt/` from the Q8_0 sidecar GGUF (step 4
 above). Keep the trunk view, native pack and expert profile. The launcher can run this step for you.
 
-**Single-source Q5 draft.** The converter also accepts the original UD-IQ4_XS **first shard** as its only input (step
-4b): the blk.40 routed experts keep their stored Q5_K bytes (553,648,128 B, 528 MiB, against the Q8_0 sidecar's 816
-MiB), the nine attention/shared projections are requantized into the same Q8_0 `dense.bin` layout (70,335,488 B,
-byte-identical to the sidecar conversion), and the four indexer weights plus six BF16 hyper-connection matrices are
-carried over. Point `--mtp` at the new directory; nothing else in the run config changes. The Q8_0 sidecar remains the
-default source. Later shards and the trunk view carry no blk.40 and are refused with that reason.
+**Single-source Q5 draft.** Use step 4b to build `$P/mtp-rt-q5` directly from the original UD-IQ4_XS first shard.
+The 256 routed experts keep their Q5_K bytes (528 MiB). The converter writes nine Q8_0 projections and converts the
+six hyper-connection source matrices to BF16. The dense file has the same layout and size as the Q8 sidecar conversion
+(70,335,488 bytes). Of its 30 tensors, 13 match byte for byte, including all four indexer tensors. The other 17 differ.
+
+On one RTX 3080 Ti (12 GB), serving used 619 MiB for the Q5 draft layer versus 907 MiB for the deduplicated Q8
+draft. The automatic cache consequently held 4,118 expert slots versus 3,941. Decode speed varied by request.
+
+To serve Q5, copy `terminal/strata-qwen4-35b-ud-iq4_xs.json` to `terminal/qwen4-mtp-q5.json`. In the copy,
+set the argument after `--mtp` to the **absolute path** of `mtp-rt-q5`. If the original has a sibling
+`.shared-settings.json`, copy it to `terminal/qwen4-mtp-q5.shared-settings.json` as well. Start the copy directly:
+
+```sh
+cd terminal
+.venv/bin/python -m serve.server --engine strata --config qwen4-mtp-q5.json --host 127.0.0.1 --port 8080
+```
+
+The startup log should show `native Q5_K/Q5_K`. The standard `qwen4-run.sh` launcher regenerates its own Q8 config.
 
 **1. This branch, with the new code already in place: `--build-only`.** No git sync is involved, so the branch needs no
 upstream and tracked local changes are left alone. Name your directories explicitly:
@@ -621,8 +633,8 @@ regression test asserts the flag directly and adds a case that distinguishes the
   --adapt-every 0 --pcie-frac 0.55` and `STRATA_PREFILL_CPU_SHARE=0`, four serial runs old/new/new/old on one RTX 3080 Ti
   each reported MTP 58/70 and 71 windows, and the four complete window files were byte-identical. The flag is a
   fine-grained diagnostic for a controlled configuration, not a general equality test.
-- The in-file MTP block and the sidecar are the same weights. Loading the sidecar (`--mtp`) is what enables drafting;
-  the trunk view deliberately does not carry `blk.40`.
+- Both sources contain the model's draft layer with different quantizations. Pass the converted Q8 or Q5 directory
+  to `--mtp` to enable drafting. The trunk view contains only the 40 target layers.
 - **The drafter's indexer is implemented; one snapshot corner stays approximate.** A borrowed prefix ends inside an
   indexer block, so at most `idx_block - 1` cells of that one pooled key are rebuilt from the resumed position (above).
   The rest is the model's own selection. Every number here is one RTX 3080 Ti.

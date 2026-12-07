@@ -26,9 +26,11 @@ cd PolyStrata
 配置文件原子写入；已有的 shared settings 只补缺省值，不覆盖你自己设过的键。
 
 **升级已有 pack。** 在本分支运行 `terminal/tools/mtp_qwen4_rt.py`，从现有 Q8_0 sidecar GGUF 重建 `mtp-rt/` 即可。
-转换器也接受原始 UD-IQ4_XS 第一分片单源转换（Q5_K 专家，528 MiB 而非 816 MiB）；Q8_0 sidecar 仍是默认。
-沿用原有 trunk、专家 pack 和 profile。启动器也可以执行这步，运行 `./qwen4-run.sh --build-only`，它还会写入运行配置。
-[升级命令和核对步骤](../QWEN4.zh-CN.md#upgrading-an-existing-install)。
+沿用原有 trunk、专家 pack 和 profile。`./qwen4-run.sh --build-only` 准备 Q8 草稿并写入运行配置。
+
+**可选 Q5 草稿。** 从原始 UD-IQ4_XS 第一分片转换，再用单独配置启动服务，把 `--mtp` 指向 `mtp-rt-q5`。
+在一张 12 GB RTX 3080 Ti 上，这让草稿层节省了 288 MiB 显存。[转换和服务启动命令](../QWEN4.zh-CN.md#upgrading-an-existing-install)。
+
 模型文件还没下载的话用 `./qwen4-run.sh --download`（约 32 GiB）；只想检查机器是否满足条件用 `./qwen4-run.sh --check`。
 启动后在 `http://127.0.0.1:8080/v1` 提供 OpenAI 兼容接口，浏览器打开 `http://127.0.0.1:8080/` 可看监控面板。
 
