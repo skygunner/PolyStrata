@@ -569,11 +569,15 @@ def inkling_template_kwargs(kwargs: dict, default=0.4) -> dict:
     return {**rest, "reasoning_effort": level}
 
 
-def closed_with(text: str, think_end: str) -> str:
+def closed_with(text: str, think_end: str, compact: bool = False) -> str:
     """REASONING_CLOSE or REASONING_WRAP_UP for a model whose thinking ends with think_end (OutputParser).  Gemma 4
     ends it with <channel|>, its answer right after: a </think> there is text inside the thought, and the model
-    thought on until max_tokens (Discussion 60)."""
-    return text if think_end == THINK_END else text.replace(THINK_END + "\n\n", think_end)
+    thought on until max_tokens (Discussion 60).  Qwen4 uses compact `</think>` with no newline padding."""
+    if think_end != THINK_END:
+        return text.replace(THINK_END + "\n\n", think_end)
+    if compact:
+        return text.replace("\n" + THINK_END + "\n\n", THINK_END).replace(THINK_END + "\n\n", THINK_END)
+    return text
 
 
 # #4271: a streaming client that stops reading (a hung process, a network that dropped) leaves the thread that writes to
@@ -866,6 +870,28 @@ def poly_engine(cfg: dict) -> bool:
     return Path(str(cfg.get("exe") or "")).stem.lower() in ("strata-poly", "strata-glm")   # its name before 10-05
 
 
+def poly_basinkv_args(cfg: dict, args: list[str]) -> list[str]:
+    """Optional strata-poly BasinKV sparse KV-cache flags from run config (strictly opt-in; off by default)."""
+    if cfg.get("basinkv") is not True:
+        return []
+    out: list[str] = []
+    if "--basinkv" not in args and "--kv-sparse" not in args:
+        out.append("--basinkv")
+    specs = (
+        ("basinkv_resident", "--basinkv-resident"),
+        ("basinkv_cap", "--basinkv-cap"),
+        ("basinkv_index", "--basinkv-index"),
+        ("basinkv_kv_quant", "--basinkv-kv-quant"),
+        ("basinkv_alpha", "--basinkv-alpha"),
+        ("basinkv_beta", "--basinkv-beta"),
+    )
+    for key, flag in specs:
+        val = cfg.get(key)
+        if val is not None and flag not in args:
+            out += [flag, str(val)]
+    return out
+
+
 EOS_IDS = {248044, 248046}   # <|endoftext|>, <|im_end|>: the engine's default --eos-ids
 
 
@@ -957,6 +983,9 @@ class StrataEngine:
         self.terminal_stages: list[dict] = []  # final layer ranges from this engine start's bounded stderr log
         self.terminal_batch_sample: dict | None = None
         self.terminal_stage_sample: dict | None = None
+        self.trace_events: collections.deque = collections.deque(maxlen=4096)
+        self._trace_lock = threading.Lock()
+        self.binary_trace_events = "--trace-events" in args
         self.prefill_tok_s_mean = None
         self.progress = None             # (read, total) prompt tokens while a prompt is read, from PP lines
         self.progress_ms = 0             # PP's own milliseconds since the prompt started (its third field)
@@ -1227,6 +1256,15 @@ class StrataEngine:
                 sample = parse_stage_in_flight_sample(line)
                 if sample is not None and self.proc is proc:
                     self.terminal_stage_sample = {**sample, "observed_monotonic": time.monotonic()}
+                continue
+            if line.startswith("TTRACE "):
+                try:
+                    ev = json.loads(line[7:])
+                    if isinstance(ev, dict) and self.proc is proc:
+                        with self._trace_lock:
+                            self.trace_events.append(ev)
+                except (ValueError, TypeError):
+                    pass
                 continue
             if line.startswith(("BT ", "BDONE ")) and slot_q:   # --batch: a batch slot's own lines
                 try:
@@ -4267,29 +4305,53 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     # guesses ahead. ONE drafter per run: DFlash2 alone (no --mtp, --draft-fallback none) or the MTP alone (no DFlash2 option). Auto is DFlash2 where the engine
     # has it, on one card and on a layer split over several cards. A choice that cannot be applied (no drafter file yet, several requests at once) starts the other one if it is on this computer,
     # else none, and says why in the engine's /metrics ("drafting_note"). The start never downloads.
-    shaped = {**cfg, "args": args, **({"user_args": mine} if mine else {})}
+    poly = poly_engine(cfg)
     backend, archs = drafting.hardware_for(cfg.get("backend"))   # #5109: the config's engine family, not an idle card of another vendor
     parallel_n = cfg.get("parallel")
-    decision = drafting.apply(shaped, klass=drafting.card_class(archs) if archs else drafting_card_class(), data_dir=drafting.data_dir_of(args), backend=backend, archs=archs,
-                              vram_mib=drafting_vram_mib(cfg, backend, archs),
-                              slots=parallel_n if isinstance(parallel_n, int) and not isinstance(parallel_n, bool) else 0,
-                              engine=engine_binary(exe, cfg) if exe else exe,
-                              stages=len(gpu_list(cfg)) if layer_split_of(cfg) else 1)
-    args = shaped["args"]
-    if announce:
-        drafting.remember_note(decision.note)
-        if decision.note:
-            print(f"[strata] {drafting.line(decision.drafter, decision.note)}", flush=True)
-            hint = drafting.fetch_hint(decision, model_name=cfg.get("model_name"), backend=backend, archs=archs, data_dir=drafting.data_dir_of(args), args=args,
-                                       vram_mib=drafting_vram_mib(cfg, backend, archs))
-            if hint:
-                print(f"[strata] {hint}", flush=True)
-        elif decision.flags and drafting.slot_drafts_run(args, parallel_n, layer_split_of(cfg)):
-            print(f"[strata] {drafting.SLOT_DRAFTS_LINE}", flush=True)
-        elif decision.flags:
-            print(f"[strata] drafting: DFlash2 alone ({' '.join(decision.flags[:2])}, --draft-conf {args[args.index('--draft-conf') + 1] if '--draft-conf' in args else '-'})", flush=True)
-        if decision.vocab:                                   # log only (a support log shows which draft vocabulary was used and why)
-            print(f"[strata] drafting: {decision.vocab}", flush=True)
+    if poly:
+        # strata-poly manages its own embedded MTP (--no-draft) and external drafter (--draft-model, e.g. Inkling
+        # DSpark / Qwen4 DFlash2 safetensors); Flash-Next's drafting.apply() would strip --draft-model as unsupported.
+        asked = drafting.normalize(cfg.get("drafting"))
+        if asked == "off" or cfg.get("mtp") is False:
+            args = drafting.strip_draft_flags(args)
+            if "--no-draft" not in args:
+                args.append("--no-draft")
+            decision = drafting.Decision(asked, "off")
+        elif asked == "mtp":
+            # Explicit override to embedded MTP: strip a DFlash2 --draft-model (safetensors or Qwen4 non-GGUF)
+            # and drop any stale --no-draft so strata-poly falls back to its native embedded MTP layer.
+            dm = None
+            if "--draft-model" in args and args.index("--draft-model") + 1 < len(args):
+                dm = str(args[args.index("--draft-model") + 1])
+            if dm and (dm.lower().endswith(".safetensors")
+                       or (cfg.get("arch") == "qwen4exp" and not dm.lower().endswith(".gguf"))):
+                args = drafting.strip_draft_flags(args)
+            args = [x for x in args if x != "--no-draft"]
+            decision = drafting.Decision(asked, "mtp")
+        else:
+            decision = drafting.Decision(asked, "dflash2" if asked == "dflash2" and "--draft-model" in args else "mtp")
+    else:
+        shaped = {**cfg, "args": args, **({"user_args": mine} if mine else {})}
+        decision = drafting.apply(shaped, klass=drafting.card_class(archs) if archs else drafting_card_class(), data_dir=drafting.data_dir_of(args), backend=backend, archs=archs,
+                                  vram_mib=drafting_vram_mib(cfg, backend, archs),
+                                  slots=parallel_n if isinstance(parallel_n, int) and not isinstance(parallel_n, bool) else 0,
+                                  engine=engine_binary(exe, cfg) if exe else exe,
+                                  stages=len(gpu_list(cfg)) if layer_split_of(cfg) else 1)
+        args = shaped["args"]
+        if announce:
+            drafting.remember_note(decision.note)
+            if decision.note:
+                print(f"[strata] {drafting.line(decision.drafter, decision.note)}", flush=True)
+                hint = drafting.fetch_hint(decision, model_name=cfg.get("model_name"), backend=backend, archs=archs, data_dir=drafting.data_dir_of(args), args=args,
+                                           vram_mib=drafting_vram_mib(cfg, backend, archs))
+                if hint:
+                    print(f"[strata] {hint}", flush=True)
+            elif decision.flags and drafting.slot_drafts_run(args, parallel_n, layer_split_of(cfg)):
+                print(f"[strata] {drafting.SLOT_DRAFTS_LINE}", flush=True)
+            elif decision.flags:
+                print(f"[strata] drafting: DFlash2 alone ({' '.join(decision.flags[:2])}, --draft-conf {args[args.index('--draft-conf') + 1] if '--draft-conf' in args else '-'})", flush=True)
+            if decision.vocab:                                   # log only (a support log shows which draft vocabulary was used and why)
+                print(f"[strata] drafting: {decision.vocab}", flush=True)
     # A card that is short of VRAM for this start (a single request on a small card, or "parallel" 2 or more, every request slot a session of its own) gets work moved off
     # the GPU, never a smaller context and never fewer requests (owner, 2026-11-02): a smaller KV window on CUDA, a smaller prompt chunk and reserve on Arc, and the
     # engine sizes the rest; one plain note says it is slower (strata_control/vram_fit.py fit_start).  The person's own values are kept.  Nothing changes without one
@@ -4350,8 +4412,29 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
         pin_mib = cfg.get("pin_cache_mib")
         if isinstance(pin_mib, int) and not isinstance(pin_mib, bool) and pin_mib > 0 and "--pin-cache-mib" not in args:
             args += ["--pin-cache-mib", str(pin_mib)]
+        args += poly_basinkv_args(cfg, args)
     args = conversation_cache_min_tokens_args(args, exe or cfg.get("exe"))
+    if is_qwen4_cfg(cfg):                            # #8413: Windows discrete Qwen4 keeps WDDM VRAM and host RAM free
+        engine_exe = exe or cfg.get("exe")
+        args = qwen4_with_windows_vram_rule(cfg, args, announce=announce)
+        args = qwen4_ram_floor_args(
+            cfg, args,
+            takes_flag=(lambda flag: engine_has_text(engine_exe, flag.encode())) if engine_exe else None,
+        )
+    args = trace_events_args(args, exe or cfg.get("exe"))
     return draft_costs_args(cfg, learned_profile_args(cfg, args), exe or cfg.get("exe"))
+
+
+def trace_events_args(args: list[str], exe: str | None = None) -> list[str]:
+    """Opt-in lightweight engine trace control lines (TTRACE) when STRATA_TRACE_EVENTS is truthy."""
+    if "--trace-events" in args:
+        return args
+    raw = (os.environ.get("STRATA_TRACE_EVENTS") or "").strip().lower()
+    if raw not in ("1", "true", "yes", "on"):
+        return args
+    if not exe or engine_has_text(exe, b"--trace-events") is not True:
+        return args
+    return [*args, "--trace-events"]
 
 
 CONVERSATION_CACHE_MIN_TOKENS_DEFAULT = 1024
@@ -4373,6 +4456,257 @@ def conversation_cache_min_tokens_args(args: list[str], exe: str | None = None) 
     if not exe or engine_has_text(exe, b"--conversation-cache-min-tokens") is not True:
         return args
     return [*args, "--conversation-cache-min-tokens", str(CONVERSATION_CACHE_MIN_TOKENS_DEFAULT)]
+
+
+# ---- Windows Qwen4 WDDM VRAM & RAM reserve guard (#8413, the Strata project 0.2.29) ----
+QWEN4_GGUF_VRAM_RESERVE_MIB = 512
+QWEN4_RAM_KEEP_ENV = "STRATA_RAM_KEEP_GIB"
+QWEN4_RAM_KEEP_MIN_GIB = 5
+QWEN4_RAM_KEEP_MAX_GIB = 8
+QWEN4_RAM_KEEP_FLOOR_FLAG = "--conversation-cache-min-free-mib"
+QWEN4_RAM_OWN_FLAGS = (
+    "--ram-keep-gib", "--resident-budget-gib", "--ram-experts-gb", "--ram-experts-mib",
+    "--resident-experts", "--mmap-experts", "--ssd-experts",
+)
+QWEN4_NO_MEMORY_GUARD_ENV = "STRATA_NO_QWEN4_MEMORY_GUARD"
+QWEN4_MEMORY_GUARD_ENV = "STRATA_QWEN4_MEMORY_GUARD"
+QWEN4_RESERVE_RAISED_NOTE = (
+    "Windows: {mib} MiB of video memory are kept free for the display and your programs "
+    "(below this floor the display driver pages GPU memory to RAM); "
+    "`--vram-reserve-mib N` in this model's options sets a number"
+)
+QWEN4_RAM_KEPT_NOTE = (
+    "The engine keeps {gib} GiB of RAM free for the system and your programs "
+    "(STRATA_RAM_KEEP_GIB in this model's environment changes it, 0 turns it off)"
+)
+_QWEN4_UNIFIED_NV_TOKENS = ("gb10", "grace", "tegra", "jetson")
+
+
+def qwen4_wddm_reserve_floor_mib(vram_gib) -> int | None:
+    """The video memory (MiB) the engine's own Windows WDDM rule keeps free on a discrete card of `vram_gib` GiB
+    (engine/include/strata/core/low_vram_rules.hpp wddm_vram_safety_floor_mib): 1280 from 15 GiB, 960 from 9.5 GiB,
+    640 from 5.5 GiB; None for a smaller card or an unknown size."""
+    try:
+        gib = float(vram_gib or 0.0)
+    except (TypeError, ValueError):
+        return None
+    if gib >= 15.0:
+        return 1280
+    if gib >= 9.5:
+        return 960
+    if gib >= 5.5:
+        return 640
+    return None
+
+
+def qwen4_ram_keep_gib(ram_gib) -> int:
+    """The RAM (GiB) a Windows Qwen4 start asks the engine to keep free: a fifth of the PC's RAM rounded up,
+    clamped to [5, 8] GiB (7 on a 31 GB PC). 0 when the RAM is not known."""
+    try:
+        ram = float(ram_gib or 0.0)
+    except (TypeError, ValueError):
+        return 0
+    if ram <= 0:
+        return 0
+    return int(min(QWEN4_RAM_KEEP_MAX_GIB, max(QWEN4_RAM_KEEP_MIN_GIB, -(-ram * 0.2 // 1))))
+
+
+def qwen4_raised_vram_reserve(args, vram_gib, mine=None, *, add_if_missing: bool = False) -> tuple[list[str], int | None]:
+    """(args, mib): raise Linux-tuned `--vram-reserve-mib 512` to the Windows WDDM floor for this card
+    (qwen4_wddm_reserve_floor_mib), or append `--vram-reserve-mib <floor>` when absent and `add_if_missing=True`
+    (for strata-poly, whose default reserve is 256 MiB on 8 GB cards). Any number the person set (`mine`), any other
+    explicit number, or an unknown/small card stays unchanged."""
+    out = [str(a) for a in (args or [])]
+    flag = "--vram-reserve-mib"
+    floor = qwen4_wddm_reserve_floor_mib(vram_gib)
+    mine_s = [str(a) for a in (mine or [])]
+    if floor is None or flag in mine_s or any(a.startswith(flag + "=") for a in mine_s):
+        return out, None
+    if flag in out[:-1]:
+        at = out.index(flag) + 1
+        if out[at].strip() != str(QWEN4_GGUF_VRAM_RESERVE_MIB) or floor <= QWEN4_GGUF_VRAM_RESERVE_MIB:
+            return out, None
+        out[at] = str(floor)
+        return out, floor
+    for idx, tok in enumerate(out):
+        if tok.startswith(flag + "="):
+            val = tok.split("=", 1)[1].strip()
+            if val != str(QWEN4_GGUF_VRAM_RESERVE_MIB) or floor <= QWEN4_GGUF_VRAM_RESERVE_MIB:
+                return out, None
+            out[idx] = f"{flag}={floor}"
+            return out, floor
+    if add_if_missing:
+        return [*out, flag, str(floor)], floor
+    return out, None
+
+
+def is_qwen4_cfg(cfg: dict | None) -> bool:
+    """True when `cfg` is a Qwen4-35B-A3B run config (arch qwen4exp or qwen4 model_name)."""
+    if not isinstance(cfg, dict):
+        return False
+    return str(cfg.get("arch") or "").lower() == "qwen4exp" or "qwen4" in str(cfg.get("model_name") or "").lower()
+
+
+def _qwen4_is_windows() -> bool:
+    return os.name == "nt"
+
+
+def _qwen4_guard_off(cfg: dict | None) -> bool:
+    return os.environ.get(QWEN4_NO_MEMORY_GUARD_ENV) == "1" or (cfg or {}).get("memory_guard") is False
+
+
+def _qwen4_guard_asked(cfg: dict | None) -> bool:
+    return (cfg or {}).get("memory_guard") is True or os.environ.get(QWEN4_MEMORY_GUARD_ENV) == "1"
+
+
+def qwen4_windows_discrete_card(cfg: dict | None) -> bool:
+    """True when this start runs on a discrete CUDA/HIP GPU (excludes UMA APUs and NVIDIA unified-memory chips).
+    False when it cannot be read so nothing is changed."""
+    backend = str((cfg or {}).get("backend") or "cuda").lower()
+    if backend not in ("cuda", "hip"):
+        return False
+    try:
+        from strata_control import engine_component
+        if backend == "hip":
+            archs = [str(a).lower() for a in engine_component.hip_archs_present()]
+            return bool(archs) and not any(a in HIP_IGPU_ARCHS for a in archs)
+        names = [str(n).lower() for n in engine_component._smi_query("name") if str(n).strip()]
+        if not names:
+            return False
+        gpus = (cfg or {}).get("gpu")
+        dev = gpus[0] if isinstance(gpus, list) and gpus else (gpus if isinstance(gpus, int) and not isinstance(gpus, bool) else 0)
+        name = names[dev] if isinstance(dev, int) and 0 <= dev < len(names) else names[0]
+        return not any(tok in name for tok in _QWEN4_UNIFIED_NV_TOKENS)
+    except Exception:                                      # noqa: BLE001 - unreadable card changes nothing
+        return False
+
+
+def qwen4_windows_card_gib(cfg: dict | None) -> float | None:
+    """The video memory (GiB) of the discrete card this Windows start uses; None when it cannot be read."""
+    backend = str((cfg or {}).get("backend") or "cuda").lower()
+    try:
+        from strata_control import engine_component
+        if backend == "hip":
+            adapters = engine_component.windows_display_adapters()
+            devices = {c.get("device") for c in engine_component.windows_amd_cards(adapters)}
+            sizes = [float(a.get("vram_gb") or 0.0) for a in adapters if a.get("device") in devices]
+            return max(sizes) if sizes and max(sizes) > 0 else None
+        gl = gpu_list(cfg or {})
+        got = gpu_vram_mib(gl or [0], hip=False)
+        if got:
+            vals = [float(v) for v in got.values() if v and v > 0]
+            return min(vals) / 1024.0 if vals else None
+        return None
+    except Exception:                                      # noqa: BLE001 - unreadable card changes nothing
+        return None
+
+
+def _qwen4_host_ram_gib() -> float:
+    """Total physical host RAM in GiB (0.0 when unavailable)."""
+    try:
+        if os.name == "nt":
+            import ctypes
+
+            class _MemStat(ctypes.Structure):
+                _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                            *[(n, ctypes.c_ulonglong) for n in ("ullTotalPhys", "ullAvailPhys", "ullTotalPageFile",
+                                                                "ullAvailPageFile", "ullTotalVirtual", "ullAvailVirtual",
+                                                                "ullAvailExtendedVirtual")]]
+            ms = _MemStat(dwLength=ctypes.sizeof(_MemStat))
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(ms)) and ms.ullTotalPhys > 0:
+                return float(ms.ullTotalPhys) / float(1 << 30)
+        from strata_control import cgroup_memory
+        total, _ = cgroup_memory.ram_bytes()
+        if total and total > 0:
+            return float(total) / float(1 << 30)
+    except Exception:                                      # noqa: BLE001 - fallback below
+        pass
+    try:
+        import psutil
+        return float(psutil.virtual_memory().total) / float(1 << 30)
+    except Exception:                                      # noqa: BLE001 - unknown RAM keeps nothing
+        return 0.0
+
+
+def qwen4_memory_guard_on(cfg: dict | None, *, windows: bool | None = None, discrete: bool | None = None) -> bool:
+    """#8413: True when the Windows Qwen4 memory guard applies (CUDA/HIP discrete card, not disabled by
+    `"memory_guard": false` or STRATA_NO_QWEN4_MEMORY_GUARD=1). Default ON on Windows; opt-in on Linux via
+    `"memory_guard": true` or STRATA_QWEN4_MEMORY_GUARD=1 (RAM rules only; VRAM WDDM floor is Windows-only)."""
+    if not isinstance(cfg, dict) or _qwen4_guard_off(cfg) or not is_qwen4_cfg(cfg):
+        return False
+    if str(cfg.get("backend") or "cuda").lower() not in ("cuda", "hip"):
+        return False
+    if not (_qwen4_is_windows() if windows is None else windows) and not _qwen4_guard_asked(cfg):
+        return False
+    return qwen4_windows_discrete_card(cfg) if discrete is None else bool(discrete)
+
+
+def qwen4_with_windows_vram_rule(cfg: dict, args: list[str], *, windows: bool | None = None,
+                                 discrete: bool | None = None, vram_gib: float | None = None,
+                                 announce: bool = True) -> list[str]:
+    """Windows-only WDDM VRAM reserve guard for Qwen4 (#8413): raises Linux-tuned `--vram-reserve-mib 512` to the
+    card's WDDM floor (1280 / 960 / 640 MiB), and supplies that floor when omitted on strata-poly."""
+    if not (_qwen4_is_windows() if windows is None else windows) or not qwen4_memory_guard_on(
+        cfg, windows=windows, discrete=discrete
+    ):
+        return args
+    if vram_gib is None:
+        vram_gib = qwen4_windows_card_gib(cfg)
+    out, mib = qwen4_raised_vram_reserve(args, vram_gib, user_args.capture(cfg), add_if_missing=poly_engine(cfg))
+    if mib is None:
+        return args
+    if announce:
+        print(f"[strata] Qwen4-35B-A3B: {QWEN4_RESERVE_RAISED_NOTE.format(mib=mib)}", flush=True)
+    return out
+
+
+def qwen4_ram_keep_for(cfg: dict, args: list[str], *, ram_gib: float | None = None,
+                       windows: bool | None = None, discrete: bool | None = None) -> int:
+    """GiB of host RAM to keep free for a Qwen4 start (#8413), or 0 when off / overridden by explicit RAM flags."""
+    if not qwen4_memory_guard_on(cfg, windows=windows, discrete=discrete):
+        return 0
+    arg_strs = [str(a) for a in (args or [])]
+    if any(f in arg_strs or any(a.startswith(f + "=") for a in arg_strs) for f in QWEN4_RAM_OWN_FLAGS):
+        return 0
+    own = (cfg.get("env") or {}).get(QWEN4_RAM_KEEP_ENV, os.environ.get(QWEN4_RAM_KEEP_ENV))
+    if own is not None and str(own).strip() != "":
+        try:
+            return max(0, int(float(own)))
+        except ValueError:
+            return 0
+    if ram_gib is None:
+        ram_gib = _qwen4_host_ram_gib()
+    return qwen4_ram_keep_gib(ram_gib)
+
+
+def qwen4_with_ram_keep_env(cfg: dict, args: list[str], env: dict, *, ram_gib: float | None = None,
+                            windows: bool | None = None, discrete: bool | None = None,
+                            announce: bool = True) -> dict:
+    """Populate STRATA_RAM_KEEP_GIB in `env` for guarded Qwen4 starts when not already set."""
+    if QWEN4_RAM_KEEP_ENV in env:
+        return env
+    keep = qwen4_ram_keep_for(cfg, args, ram_gib=ram_gib, windows=windows, discrete=discrete)
+    if keep <= 0:
+        return env
+    if announce:
+        print(f"[strata] Qwen4-35B-A3B: {QWEN4_RAM_KEPT_NOTE.format(gib=keep)}", flush=True)
+    env[QWEN4_RAM_KEEP_ENV] = str(keep)
+    return env
+
+
+def qwen4_ram_floor_args(cfg: dict, args: list[str], *, takes_flag=None, ram_gib: float | None = None,
+                         windows: bool | None = None, discrete: bool | None = None) -> list[str]:
+    """Append `--conversation-cache-min-free-mib N` matching the RAM headroom floor when unset."""
+    flag = QWEN4_RAM_KEEP_FLOOR_FLAG
+    arg_strs = [str(a) for a in (args or [])]
+    if flag in arg_strs or any(a.startswith(flag + "=") for a in arg_strs):
+        return args
+    keep = qwen4_ram_keep_for(cfg, args, ram_gib=ram_gib, windows=windows, discrete=discrete)
+    if keep <= 0 or keep * 1024 <= 2560:
+        return args
+    if takes_flag is not None and takes_flag(flag) is False:
+        return args
+    return [*args, flag, str(keep * 1024)]
 
 
 DRAFT_COSTS_DEFAULT = draft_costs_default()    # "draft_costs": true / false in a config overrides it
@@ -4614,6 +4948,8 @@ def child_env(cfg: dict, *, offline: bool = False) -> dict:
         env["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in ordered_gpus(cfg))
     for k, v in (cfg.get("env") or {}).items():      # engine settings the config carries (AMD: the GEMM tuning table)
         env[str(k)] = str(v)
+    if is_qwen4_cfg(cfg):                            # #8413: Windows Qwen4 keeps host RAM free (STRATA_RAM_KEEP_GIB)
+        qwen4_with_ram_keep_env(cfg, user_args.merge(list(cfg.get("args") or []), user_args.capture(cfg)), env)
     # #6497: honor an explicit CPU thread cap (`--pool-workers N` or `threads`) in OpenMP/BLAS runtimes too unless
     # the user already set OMP_NUM_THREADS explicitly.
     pw = _configured_pool_workers(cfg)
@@ -4934,6 +5270,10 @@ class Service:
     def _read_tokenizer(self, tokenizer) -> None:
         """What the model's tokenizer says of the model: the texts that stay text inside a message, the tokens that
         end a reply, and how it writes a tool call."""
+        with self._prompt_cache_lock:
+            self._exact_prompt_cache.clear()
+            self._render_inc_cache.clear()
+            self._tpl_const_cache.clear()
         self.parser_cls = parser_for_template(getattr(self.template, "source", None))   # reads the model's output (reasoning, content, tool calls): by the template's tool-call form
         self.literals = literal_tags(getattr(tokenizer, "control_tokens", ()))
         im_end = tokenizer.encode(IM_END, parse_special=True)
@@ -4961,9 +5301,10 @@ class Service:
             if key in special}
         # how the model writes a tool call (serve/frontend.py's OutputParser)
         pre = getattr(tokenizer, "pre", "")
-        # Qwen4 and Qwen3.8 share qwen4exp in GGUF; only the tokenizer distinguishes Qwen4's effort dialect and
-        # its model-card sampling with MTP.  Keep family=None: output parsing and tool markup use that structural value.
-        self.qwen4 = pre == "qwen4"
+        self.compact_think = bool(getattr(self.template, "compact_think", False))
+        # Qwen4 and Qwen3.8 share qwen4exp in GGUF; the tokenizer's pre and the template probe distinguish Qwen4's
+        # effort dialect and its model-card sampling with MTP.  family stays None: output parsing uses that structural value.
+        self.qwen4 = (pre == "qwen4") or bool(getattr(self.template, "_is_qwen4", False))
         self.call_format = "glm" if pre in ("glm4", "glm5", "flint", "laguna") else "gemma" if pre == "gemma4" else \
             "dsml" if pre in ("joyai-llm", "deepseek-v3") else "lfm2" if pre == "lfm2" else \
             "inkling" if pre == "inkling2" else "function"
@@ -4972,7 +5313,8 @@ class Service:
             self.parser_cls = InklingOutputParser
             self.text_open_ids = tokenizer.encode(INK_TEXT_OPEN, parse_special=True)
             self._force_text = inkling_forced_call
-        self.set_family("hy4" if self.hy4 else "inkling" if self.call_format == "inkling" else None)
+        self.set_family("hy4" if self.hy4 else "inkling" if self.call_format == "inkling"
+                        else "qwen4" if self.qwen4 else None)
         openers = TURN_OPENERS_OF_PRE.get(pre) or TURN_OPENERS[self.call_format]
         # templates that read a tool as OpenAI sends it, {"type": "function", "function": {...}}: Gemma's and DeepSeek's
         # look inside it, and Laguna's prints it whole (vLLM and llama.cpp give it the request's tools as they are)
@@ -5765,6 +6107,13 @@ class Service:
         info = getattr(self.engine, "info", None) or {}
         return "co_read" in info or "sessions" in info
 
+    def _qwen4_mtp_card(self) -> bool:
+        """Qwen4 on the strata engine keeps its official sampled defaults even with the MTP sidecar (this route's
+        validated choice); the poly route keeps #3354's greedy.  A real strata engine has an exe; mock engines do
+        not, so a test exercises the sampled rule only when it gives its engine one."""
+        return (getattr(self, "qwen4", False) and bool(getattr(self.engine, "exe", ""))
+                and not self._is_poly_engine())
+
     def _poly_startup_reserve(self) -> int:
         info = getattr(self.engine, "info", None) or {}
         if info.get("reserve_mib") is not None:
@@ -6210,7 +6559,8 @@ class Service:
 
     def set_shared(self, defaults) -> dict:
         """The settings every client gets for what it leaves out; {} / None = clients use their own again."""
-        self.shared = clean_shared_defaults(defaults, hy4=self.hy4, inkling=self.call_format == "inkling", qwen4=self.qwen4)
+        self.shared = clean_shared_defaults(defaults, hy4=self.hy4, inkling=self.call_format == "inkling",
+                                            qwen4=self.qwen4)
         if self.shared_path:
             try:
                 if self.shared:
@@ -6247,7 +6597,7 @@ class Service:
                         "enable_thinking" not in ctk and "reasoning_effort" not in ctk:
                     req["reasoning_effort"] = effort
             elif not req.get("thinking") and not req.get("output_config"):
-                if effort == "none" or effort == 0:
+                if effort in ("none", "off") or effort == 0:
                     req["thinking"] = {"type": "disabled"}
                 else:                       # "thinking" too: under "on_request" an effort alone does not think
                     req["thinking"], req["output_config"] = {"type": "adaptive"}, {"effort": effort}
@@ -6406,6 +6756,73 @@ class Service:
                 "requests_kept": len(hist), "totals": totals, "hardware": tel["now"],
                 "hardware_static": static, "history": tel["history"], "time": now}
 
+    def trace_snapshot(self, since_ms: int | None = None, until_ms: int | None = None) -> dict:
+        """GET /v1/trace: bounded ring buffer of lightweight engine trace events for external profilers."""
+        now_ms = int(time.time() * 1000)
+        raw_events: list[dict] = []
+        binary_trace = False
+        eng = getattr(self, "engine", None)
+        if eng is not None:
+            binary_trace = bool(getattr(eng, "binary_trace_events", False))
+            lock = getattr(eng, "_trace_lock", None)
+            buf = getattr(eng, "trace_events", None)
+            if buf is not None:
+                if lock is not None:
+                    with lock:
+                        raw_events = list(buf)
+                else:
+                    raw_events = list(buf)
+        if not raw_events:
+            with self.status_lock:
+                hist = list(self.history)
+            for rec in hist:
+                t_start_s = rec.get("time")
+                if not isinstance(t_start_s, (int, float)):
+                    continue
+                dur_s = rec.get("duration_s")
+                prompt_ms = float(rec.get("prompt_ms") or 0.0)
+                decode_ms = float(rec.get("decode_ms") or 0.0)
+                dur_ms = (prompt_ms + decode_ms) or (float(dur_s or 0.0) * 1000.0)
+                end_ms = int(round(float(t_start_s) * 1000.0 + dur_ms))
+                raw_events.append({
+                    "kind": "request_done",
+                    "source": "history_fallback",
+                    "ts_ms": end_ms,
+                    "dur_ms": round(dur_ms, 2),
+                    "prompt_tokens": int(rec.get("prompt_tokens") or 0),
+                    "reused": int(rec.get("reused") or 0),
+                    "prompt_read": int(rec.get("prompt_read") or 0),
+                    "prompt_ms": round(prompt_ms, 2),
+                    "generated": int(rec.get("engine_generated") or rec.get("output_tokens") or 0),
+                    "decode_ms": round(decode_ms, 2),
+                    "finish": str(rec.get("finish") or ""),
+                    "hit_rate": rec.get("hit_rate"),
+                    "pcie_share": rec.get("pcie_share"),
+                })
+        events: list[dict] = []
+        for ev in raw_events:
+            ts = ev.get("ts_ms")
+            if not isinstance(ts, (int, float)):
+                continue
+            dur = float(ev.get("dur_ms") or 0.0)
+            start_ts = float(ts) - max(0.0, dur)
+            if since_ms is not None and float(ts) < float(since_ms):
+                continue
+            if until_ms is not None and start_ts > float(until_ms):
+                continue
+            events.append(ev)
+        return {
+            "schema": "polystrata.trace/v1",
+            "server_time_ms": now_ms,
+            "engine": {
+                "model": self.model,
+                "backend": getattr(self, "backend", None),
+                "binary_trace": binary_trace,
+                "max_context": self.reported_ctx(),
+            },
+            "events": events,
+        }
+
     def prometheus(self) -> str:
         """GET /metrics/prometheus: the totals and what is running in Prometheus' text format, under llama-server's
         metric names (llamacpp:*) so its dashboards work unchanged; the drafts and requests as strata:*."""
@@ -6510,8 +6927,12 @@ class Service:
             while len(cache) > limit:
                 cache.popitem(last=False)
 
+    def _prompt_cache_scope(self) -> tuple:
+        """Model + template + tokenizer identity so prompt/template caches never cross-pollinate on switch (#415)."""
+        return (self.model, id(self.template), id(self.tok))
+
     def _inkling_effort_banner(self, ink_kw: dict) -> str:
-        ckey = ("inkling_banner", tuple(sorted(ink_kw.items())))
+        ckey = ("inkling_banner", self.model, id(self.template), tuple(sorted(ink_kw.items())))
         banner = self._tpl_const_cache.get(ckey)
         if banner is None:
             probe = self.template.render([{"role": "user", "content": ""}], tools=None, **ink_kw)
@@ -6521,7 +6942,7 @@ class Service:
         return banner
 
     def _qwen_const_parts(self, kw_no_agp: dict) -> tuple[str, str]:
-        ckey = ("qwen_const", _freeze_val(sorted(kw_no_agp.items())))
+        ckey = ("qwen_const", self.model, id(self.template), _freeze_val(sorted(kw_no_agp.items())))
         got = self._tpl_const_cache.get(ckey)
         if got is None:
             sentinel = [{"role": "user", "content": "__STRATA_SENTINEL__"}]
@@ -6536,7 +6957,7 @@ class Service:
         filtered = _filter_empty_turns(messages)
         ink_kw = inkling_template_kwargs(kwargs, default=self.inkling_default_effort())
         tools_key = _freeze_val(tools) if tools else ()
-        eff_key = (tools_key, _freeze_val(sorted(ink_kw.items())))
+        eff_key = (self.model, id(self.template), tools_key, _freeze_val(sorted(ink_kw.items())))
         n_msg = len(filtered)
         hit = None
         if self._render_inc_cache is not None:
@@ -6592,11 +7013,12 @@ class Service:
         filtered = _filter_empty_turns(messages)
         kw_no_agp = {k: v for k, v in kw.items() if k != "add_generation_prompt"}
         tools_key = _freeze_val(tools) if tools else ()
-        preserve = bool(kw_no_agp.get("preserve_thinking"))
+        preserve = (kw_no_agp.get("preserve_thinking") is not False) if self.qwen4 else bool(kw_no_agp.get("preserve_thinking"))
         # Only cache immutable prefix when preserve_thinking is explicitly present or not using template default True
-        # (both qwen36 and serve/chat_template.jinja keep preserve=True when preserve_thinking=True, and
-        # boundary K = last_query_index + 1 ending on a non-tool_response user message works for both!).
-        cache_key = ("qwen", tools_key, _freeze_val(sorted(kw_no_agp.items())))
+        # (both qwen36 and serve/chat_template.jinja keep preserve=True when preserve_thinking=True; Qwen4 defaults
+        # preserve_thinking=True and also reorders tool-result runs against the preceding assistant's tool_calls, so
+        # we never split an incremental suffix starting on a tool message).
+        cache_key = ("qwen", self.model, id(self.template), tools_key, _freeze_val(sorted(kw_no_agp.items())))
         n_msg = len(filtered)
         num_sys = 0
         while num_sys < n_msg and isinstance(filtered[num_sys], dict) and filtered[num_sys].get("role") in ("system", "developer"):
@@ -6616,7 +7038,9 @@ class Service:
         if hit is not None:
             k_len, prefix_no_agp = hit
             last_m = filtered[k_len - 1]
-            if isinstance(last_m, dict) and last_m.get("role") != "tool" and not any(
+            if isinstance(last_m, dict) and last_m.get("role") != "tool" \
+                    and not (isinstance(filtered[k_len], dict) and filtered[k_len].get("role") == "tool") \
+                    and not any(
                 isinstance(m, dict) and m.get("role") in ("system", "developer") for m in filtered[k_len:]
             ):
                 if preserve or (last_m.get("role") == "user" and not (
@@ -6657,11 +7081,15 @@ class Service:
         if self.hy4:                                   # Hy4's template reads reasoning_effort no_think | high | max (serve/hy4_dialect.py)
             return self.template.render(messages, tools=tools, **hy4_dialect.template_kwargs(kwargs))
         effort = kwargs.get("reasoning_effort")
-        off = kwargs.get("enable_thinking") is False
+        off = kwargs.get("enable_thinking") is False or str(effort or "").strip().lower() in ("off", "none")
         # said either way: Gemma's template thinks only when told to, the others unless told not to.  The config's
         # preserve_thinking is the default; a request's chat_template_kwargs can still turn it off.
         kwargs = {**self.template_tokens, **({"preserve_thinking": True} if self.preserve_thinking else {}), **kwargs,
                   "enable_thinking": not off}
+        if off:
+            kwargs.pop("reasoning_effort", None)
+        elif self.qwen4 and kwargs.get("reasoning_effort") == "medium":
+            kwargs["reasoning_effort"] = "high"
         if self.openai_tools and tools:   # their templates read a tool as OpenAI sends it (_read_tokenizer())
             tools = [{"type": "function", "function": t} for t in tools]
         if self.call_format == "inkling":
@@ -6707,7 +7135,7 @@ class Service:
         A control token's text (<|im_start|>, <|im_end|>, <|endoftext|>, ...) inside a message is text as well: only
         the control tokens the template writes are control tokens.  `store=False` (a token count) reuses the kept
         prompts without adding or replacing one."""
-        exact_key = (_freeze_val(messages), _freeze_val(tools), _freeze_val(kwargs),
+        exact_key = (self._prompt_cache_scope(), _freeze_val(messages), _freeze_val(tools), _freeze_val(kwargs),
                      bool(self.effort_end), bool(self.preserve_thinking))
         with self._prompt_cache_lock:
             hit = self._exact_prompt_cache.get(exact_key)
@@ -6716,7 +7144,8 @@ class Service:
                 if self.prompts is not None:
                     self.prompts.last_reused = hit[1]
                 return list(hit[0])
-        marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals)
+        marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals,
+                                                            keep_tool_wrap=not self.qwen4)
         prompt = self.render_prompt(marked, marked_tools, kwargs)
         plain = ()
         if changed:
@@ -6867,7 +7296,9 @@ class Service:
         if self.drop_oldest:
             messages, ids = self.drop_oldest_turns(messages, tools, kwargs, ids, max_new)
             encoded_ids = ids
-        if force and kwargs.get("enable_thinking", True) is False:
+        thinking_on = (kwargs.get("enable_thinking", True) is not False
+                       and str(kwargs.get("reasoning_effort") or "").strip().lower() not in ("off", "none"))
+        if force and not thinking_on:
             # (Inkling 2: the forced call is the reply's block, in place of the text block render_prompt() opened)
             if self.text_open_ids and ids[-len(self.text_open_ids):] == self.text_open_ids:
                 ids = ids[:-len(self.text_open_ids)]
@@ -6967,7 +7398,7 @@ class Service:
                     raise ContextOverflow("request exceeds the context window: "
                                           f"pinned prefix ({len(prefix_ids)} tokens) exceeds context ({ctx})",
                                           prompt=len(prefix_ids), context=ctx)
-                return ids, kwargs.get("enable_thinking", True) is not False, 0
+                return ids, thinking_on, 0
         room = ctx - CTX_SLACK - len(ids)
         fit = self.fit_max_tokens or self.drop_oldest
         if max_new is None or max_new <= 0 or (fit and room < 1):
@@ -7028,15 +7459,16 @@ class Service:
                     write_temporary(combined, [p for p, _ in encoded])
         if req is not None and req.get("strata_prefix") is not None:
             req["strata_prefix"] = self.resolve_prefix(req["strata_prefix"], messages, tools, kwargs, ids, bool(images))
-        return ids, kwargs.get("enable_thinking", True) is not False, max_new
+        return ids, thinking_on, max_new
 
     PREFIX_END = "\u0001strata-prefix-end\u0001"          # marks where a message's shared part ends in the rendered prompt
 
     def _head_prefix_ids(self, head_msgs, tools, kwargs, strip_inkling_effort: bool = False) -> list[int]:
         """Token ids for rendered `head_msgs` + `tools`, trimmed at `PREFIX_END` (and Inkling 2's effort turn)."""
-        marked, marked_tools, changed = mark_think_literals(head_msgs, tools, self.literals)
+        marked, marked_tools, changed = mark_think_literals(head_msgs, tools, self.literals,
+                                                            keep_tool_wrap=not self.qwen4)
         effort = kwargs.get("reasoning_effort")
-        off = kwargs.get("enable_thinking") is False
+        off = kwargs.get("enable_thinking") is False or str(effort or "").strip().lower() in ("off", "none")
         kw = ({k: v for k, v in kwargs.items() if k not in ("reasoning_effort", "enable_thinking")}
               if self.effort_end and (off or effort not in (None, "", "xhigh", "high")) else dict(kwargs))
         if self.call_format == "inkling":
@@ -7046,6 +7478,10 @@ class Service:
         else:
             kw = {**self.template_tokens, **({"preserve_thinking": True} if self.preserve_thinking else {}), **kw,
                   "enable_thinking": not off}
+            if off:
+                kw.pop("reasoning_effort", None)
+            elif self.qwen4 and kw.get("reasoning_effort") == "medium":
+                kw["reasoning_effort"] = "high"
         if self.openai_tools and marked_tools:
             marked_tools = [{"type": "function", "function": t} for t in marked_tools]
         kw["add_generation_prompt"] = False
@@ -7092,6 +7528,16 @@ class Service:
             print("[strata] strata_prefix ignored: the request has images", flush=True)
             return {}
         what = ",".join(f"{k}={v}" for k, v in spec.items())
+
+        def safe_head_ids(msgs):
+            """_head_prefix_ids, but a prefix the chat template will not render alone is no reason to refuse the request (#8183, #8370, #8420): Qwen's templates raise "No user query found in messages." for a
+            head that holds only the system message, and the app marks exactly that head on the first turn of an agent chat.  The request goes on without a pinned prefix, said in the log."""
+            try:
+                return self._head_prefix_ids(msgs, tools, kwargs)
+            except ValueError as e:                           # TemplateRequestError is one; so is any refusal of the template's raise_exception
+                print(f"[strata] strata_prefix {what} ignored: the chat template does not render that part of the conversation alone ({e})", flush=True)
+                return None
+
         if "tokens" in spec:
             n = spec["tokens"]
         elif "messages" in spec:
@@ -7100,7 +7546,10 @@ class Service:
                 print(f"[strata] strata_prefix.messages={k} ignored: the request has {len(messages)} message(s) and the "
                       "prefix must leave at least the last one", flush=True)
                 return {}
-            n = self._lcp_len(self._head_prefix_ids(messages[:k], tools, kwargs), ids)
+            head = safe_head_ids(messages[:k])
+            if head is None:
+                return {}
+            n = self._lcp_len(head, ids)
         else:
             i, chars = spec["message"], spec["chars"]
             text = messages[i].get("content") if 0 <= i < len(messages) else None
@@ -7108,7 +7557,10 @@ class Service:
                 print(f"[strata] strata_prefix ignored: message {i} has no text of {chars} characters", flush=True)
                 return {}
             cut = messages[:i] + [{**messages[i], "content": text[:chars] + self.PREFIX_END}]
-            n = self._lcp_len(self._head_prefix_ids(cut, tools, kwargs), ids)
+            head = safe_head_ids(cut)
+            if head is None:
+                return {}
+            n = self._lcp_len(head, ids)
         if n < 1 or n >= len(ids) - 1:
             print(f"[strata] strata_prefix {what} ignored: it leaves no usable prefix of the {len(ids)}-token prompt "
                   f"(common start {n})", flush=True)
@@ -7391,9 +7843,10 @@ class Service:
         `force` (forced_call): the opening of the call the reply must make - see prepare()."""
         # the model card's sampling for this thinking state, then the config's block, then the settings shared with
         # apps; the request's own fields win over all of them
-        # #3354: MTP requests that specify no sampling stay greedy, except Qwen4: its official sampled defaults
-        # also apply with the MTP sidecar.  Request/shared/config sampling still wins, and explicit zero stays greedy.
-        mtp_greedy = (self.has_mtp and not getattr(self, "qwen4", False)
+        # #3354: MTP requests that specify no sampling stay greedy, except Qwen4 on the strata engine: its official
+        # sampled defaults also apply with the MTP sidecar (the poly route keeps greedy).  Request/shared/config
+        # sampling still wins, and explicit zero stays greedy.
+        mtp_greedy = (self.has_mtp and not self._qwen4_mtp_card()
                       and not request_asks_sampling(sampling, self.shared, self.sampling_defaults))
         card = {} if mtp_greedy else model_card_sampling(
             self.model_arch, thinking,
@@ -7435,7 +7888,7 @@ class Service:
         parser = self.parser_cls(thinking=thinking, tools=with_history_tools(tools, sampling), stream_tools=True,
                                  recover=self.tool_call_recovery, declared_only=declared_only,
                                  deferred=deferred or self.undeclared_tool_calls == "call",   # #4622: opt-in, as for a deferred tool
-                                 call_format=self.call_format, opened=opened)
+                                 call_format=self.call_format, opened=opened, compact_think=self.compact_think)
         detok, n, finish = Detokenizer(self.tok), 0, "length"
         run_tok, run_len, repeated = None, 0, False     # #606: the current run of one repeated token
         thinking_n = 0                                  # tokens written while thinking (Responses' reasoning_tokens)
@@ -7447,7 +7900,7 @@ class Service:
                     if isinstance(t, dict) and isinstance(t.get("name"), str)]
         # (a): armed for a request with tools, on the template's own call form (the Qwen form; a JSON-form parser or another
         # family keeps sending the text as it is)
-        hold = ToolMarkupHold(bool(self.tool_markup_retry and declared and self.family is None
+        hold = ToolMarkupHold(bool(self.tool_markup_retry and declared and self.family in (None, "qwen4")
                                    and self.parser_cls is OutputParser))
         parser_done, markup_retried = False, None
 
@@ -7813,7 +8266,8 @@ class Service:
                             # #1053: the model wrote its reasoning and stopped before </think>: the client would get
                             # an empty answer.  Close the thinking once and let it answer.
                             close_retried = True
-                            extra = self.tok.encode(closed_with(REASONING_CLOSE, parser.think_end), parse_special=True)
+                            extra = self.tok.encode(closed_with(REASONING_CLOSE, parser.think_end,
+                                                                compact=self.compact_think), parse_special=True)
                             if max_new - n - len(extra) >= 1:
                                 print("[strata] the reply ended inside its thinking with no answer: closing the "
                                       "thinking once and continuing (reasoning_close_retry)", flush=True)
@@ -7850,8 +8304,9 @@ class Service:
                                 kind = "rejected" if names else dead[1]
                                 near = closest_declared(names[0], declared) if names else None
                                 note = tool_retry_note(kind, names[:3], declared, near)
+                                think_off = "<think></think>" if self.compact_think else "<think>\n\n</think>\n\n"
                                 extra = self.tok.encode(IM_END + "\n<|im_start|>user\n" + note + IM_END
-                                                        + "\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+                                                        + "\n<|im_start|>assistant\n" + think_off
                                                         + (forced_text or ""), parse_special=True)
                                 if max_new - n - len(extra) >= TOOL_RETRY_MIN_ROOM:
                                     dropped = hold.drop()
@@ -7872,7 +8327,8 @@ class Service:
                                                              stream_tools=True, recover=self.tool_call_recovery,
                                                              declared_only=declared_only,
                                                              deferred=deferred or self.undeclared_tool_calls == "call",
-                                                             call_format=self.call_format)
+                                                             call_format=self.call_format,
+                                                             compact_think=self.compact_think)
                                     detok, tail, parser_done, force, budget = Detokenizer(self.tok), "", False, None, None
                                     if forced_text:     # a forced call (tool_choice): its opening again, read as
                                         for ev in cut(parser.feed(forced_text)):     # if the model had written it
@@ -7896,7 +8352,8 @@ class Service:
                                 text = (REASONING_WRAP_UP.partition("\n" + THINK_END)[0] + INK_END
                                         + (force or INK_MSG))
                             else:
-                                text = closed_with(REASONING_WRAP_UP, parser.think_end) + (force or "")
+                                text = closed_with(REASONING_WRAP_UP, parser.think_end,
+                                                   compact=self.compact_think) + (force or "")
                         elif self.call_format == "inkling":     # a block of its own: no blank line before it
                             text = force
                         else:
@@ -9018,6 +9475,19 @@ def make_handler(svc: Service):
                     # the last 12 requests; `?requests=all` every one kept (the Monitor's "Show all", issue #35)
                     self._json(200, svc.metrics(all_requests="requests=all" in self.path))
                 return
+            if path == "/v1/trace":
+                if self._authorized_telemetry():
+                    qs = parse_qs(urlsplit(self.path).query)
+                    def _qint(name):
+                        vals = qs.get(name)
+                        if not vals:
+                            return None
+                        try:
+                            return int(vals[0])
+                        except (TypeError, ValueError):
+                            return None
+                    self._json(200, svc.trace_snapshot(since_ms=_qint("since_ms"), until_ms=_qint("until_ms")))
+                return
             if path == "/v1/telemetry":
                 if self._authorized_telemetry():
                     from strata_cli.client import normalize_legacy
@@ -9595,7 +10065,7 @@ def make_handler(svc: Service):
             if not svc.loaded() and not getattr(svc.engine, "unloaded", False):
                 self._json(503, {"error": {"message": "the engine is not running"}})
                 return
-            card_defaults = {} if (svc.has_mtp and not getattr(svc, "qwen4", False)
+            card_defaults = {} if (svc.has_mtp and not svc._qwen4_mtp_card()
                                    and not request_asks_sampling(svc.shared, svc.sampling_defaults)) else \
                 model_card_sampling(svc.model_arch, True, greedy=asks_greedy(svc.shared, svc.sampling_defaults))
             defaults = {**card_defaults,
@@ -10692,8 +11162,12 @@ def model_settings(cfg: dict, overrides: dict | None = None, qwen4: bool = False
     if cfg.get("reasoning_effort") is not None:        # #1641: the thinking level of requests that name none
         is_ink = ("inkling" in str(cfg.get("model_name") or "").lower()
                   or any("inkling" in str(x).lower() for x in (cfg.get("args") or ())))
+        is_q4 = ("qwen4" in str(cfg.get("model_name") or "").lower()
+                 or (poly_engine(cfg) and cfg.get("arch") == "qwen4exp")
+                 or any("qwen4" in str(x).lower() for x in (cfg.get("args") or ())))
         effort = clean_shared_defaults({"reasoning_effort": cfg["reasoning_effort"]},
-                                       hy4=hy4_kind.is_hy4(cfg), inkling=is_ink, qwen4=qwen4).get("reasoning_effort")
+                                       hy4=hy4_kind.is_hy4(cfg), inkling=is_ink,
+                                       qwen4=(qwen4 or is_q4)).get("reasoning_effort")
     mode = str(cfg.get("anthropic_thinking") or "model")   # #278: "on_request" = only when the request asks
     if mode not in ("model", "on_request"):
         raise ValueError(f"anthropic_thinking must be \"model\" or \"on_request\", not {mode!r}")
@@ -10745,9 +11219,11 @@ def model_settings(cfg: dict, overrides: dict | None = None, qwen4: bool = False
         "before_load_ignore_failure": cfg.get("before_load_ignore_failure") is True,
         "before_load_strict": cfg.get("before_load_strict") is True,
         "memory_debug": bool(os.environ.get("STRATA_MEMORY_DEBUG")) or cfg.get("memory_debug") is True,
-        # 0.1.45: the model card's sampling (MODEL_CARD_SAMPLING) for the Strata project's families; the models on
-        # strata-poly have no "arch" and keep their own defaults
-        "model_arch": None if poly_engine(cfg) else cfg.get("arch") or "qwen4exp",
+        # 0.1.45: the model card's sampling (MODEL_CARD_SAMPLING) for the Strata project's families and Qwen4 on
+        # strata-poly (which declares "arch": "qwen4exp"); other models on strata-poly have no "arch" and keep
+        # their own defaults
+        "model_arch": "qwen4exp" if cfg.get("arch") == "qwen4exp" else (
+            None if poly_engine(cfg) else cfg.get("arch") or "qwen4exp"),
         "answer_room": cfg.get("answer_room") is not False,                 # 0.1.45: see ANSWER_ROOM_MIN_CAP
     }
 
@@ -11311,7 +11787,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     svc.queue_timeout_s = float(queue_timeout) if queue_timeout is not None else None
     if a.engine == "strata":                            # the model card's sampling when nothing else is said (see MODEL_CARD_SAMPLING)
         svc.model_arch = cfg.get("arch") or "qwen4exp"
-        svc.set_family("hy4" if svc.hy4 else "inkling" if svc.call_format == "inkling" else None)
+        svc.set_family("hy4" if svc.hy4 else "inkling" if svc.call_format == "inkling"
+                       else "qwen4" if svc.qwen4 else None)
         if svc.hy4:
             svc._force_text = hy4_dialect.force_text
         requested = cfg.get("parallel")
@@ -11330,7 +11807,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     # some of the same attributes from the config as the Strata project's server does
     svc.overrides, svc.cfg_overrides = overrides, cfg_overrides
     svc.apply_settings(settings)                        # (the lines below say some of them; applied again before serve())
-    if a.engine != "strata" or poly_engine(cfg):        # the mock engine and strata-poly's models: no model card's sampling
+    if a.engine != "strata" or (poly_engine(cfg) and cfg.get("arch") != "qwen4exp"):
         svc.model_arch = None
     svc.answer_room = cfg.get("answer_room") is not False
     svc.reasoning_close_retry = cfg.get("reasoning_close_retry") is True    # #1053: opt-in, off by default

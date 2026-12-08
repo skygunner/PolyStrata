@@ -163,10 +163,11 @@ GPT4O_PATTERN = (
 
 PRE_PATTERNS = {"glm4": GLM4_PATTERN, "glm5": GLM4_PATTERN,   # every other name: QWEN35_PATTERN, as before
                 "gemma4": GEMMA4_PATTERN, "lfm2": GLM4_PATTERN, "kolibri1": QWEN2_PATTERN,
-                "qwen2": QWEN2_PATTERN, "inkling2": GPT4O_PATTERN}
+                "qwen2": QWEN2_PATTERN, "qwen4": QWEN35_PATTERN, "inkling2": GPT4O_PATTERN}
 PRE_SEQUENCES = {"joyai-llm": DEEPSEEK3_SEQUENCE, "deepseek-v3": DEEPSEEK3_SEQUENCE, "flint": FLINT_SEQUENCE,
                  "laguna": LAGUNA_SEQUENCE}
-# qwen4 takes the qwen35 splitting rule but, unlike qwen35, ignores merges (llama.cpp master's qwen4 branch).
+# Qwen4 (Qwen4-35B-A3B, llama.cpp PR #33626): QWEN35_PATTERN with ignore_merges=True (tiktoken-encoded vocabulary
+# where ~201 entries cannot be reached via BPE merge chains alone).
 IGNORE_MERGES = ("glm4", "glm5", "lfm2", "inkling2", "qwen4")
 RAW = ("gemma4",)                      # vocabularies of UTF-8 pieces
 MODELS = {"gpt2": None, "gemma4": "gemma4"}   # tokenizer.ggml.model -> the pre-tokenizer it implies, if any
@@ -210,18 +211,13 @@ class UnknownPreTokenizer(ValueError):
 
 
 def pre_tokenizer_kind(pre) -> str | None:
-    """The splitting rule `pre` (the GGUF's tokenizer.ggml.pre, or a pack's tokenizer.json "pre") stands for: "qwen35", "qwen2", "deepseek3", or
+    """The splitting rule `pre` (the GGUF's tokenizer.ggml.pre, or a pack's tokenizer.json "pre") stands for: "qwen35", "qwen4", "qwen2", "deepseek3", "poly", or
     None for a type this file does not know.  An empty or missing value is the qwen35 default, as it always was."""
     p = "qwen35" if pre is None or pre == "" else str(pre)
-    # Qwen4 (arch qwen4exp) splits text with the SAME rule and BPE vocabulary as Qwen3.5: HF
-    # Qwen/Qwen4-35B-A3B README-tokenizer.md says "Qwen4 uses the same BPE vocabulary as the Qwen3.5
-    # series".  So 'qwen4' is an alias of the qwen35 pattern, not a new one - but it DOES take
-    # ignore_merges (see IGNORE_MERGES): llama.cpp master maps qwen4 to QWEN35 with ignore_merges = true,
-    # while qwen35 itself leaves it off.  201 single-piece vocabulary entries (mostly multi-character
-    # CJK, e.g. the token for "俱乐部") are unreachable by any chain of merges, which is what that flag
-    # is for: a piece that is a token is that token.
-    if p in ("qwen35", "qwen4"):
+    if p == "qwen35":
         return "qwen35"
+    if p == "qwen4":
+        return "qwen4"
     if p == "qwen2":
         return "qwen2"
     if p.startswith("deepseek"):
@@ -337,9 +333,12 @@ class Tokenizer:
         tokens = [None] * len(vocab)
         for t, i in vocab.items():
             tokens[i] = t
-        # a vocabulary whose pieces can hold a newline keeps its merges as JSON; splitlines also reads an empty merge set as []
-        merges = json.loads((path / "merges.json").read_text(encoding="utf-8")) if (path / "merges.json").exists() \
-            else (path / "merges.txt").read_text(encoding="utf-8").splitlines()
+        # a vocabulary whose pieces can hold a newline keeps its merges as JSON
+        if (path / "merges.json").exists():
+            merges = json.loads((path / "merges.json").read_text(encoding="utf-8"))
+        else:
+            raw_merges = (path / "merges.txt").read_text(encoding="utf-8")
+            merges = raw_merges.split("\n") if raw_merges else []
         types = json.loads((path / "token_type.json").read_text())
         # the pre-tokenizer's name and the GGUF's special ids (a directory from before they mattered has neither)
         meta = json.loads((path / "tokenizer.json").read_text(encoding="utf-8")) \
@@ -475,8 +474,9 @@ class Tokenizer:
             got = cache.get(piece)
             if got is None:
                 mapped = "".join(BYTE_TO_UNICODE[b] for b in piece.encode("utf-8"))
-                if self.ignore_merges and mapped in self.ids:
-                    got = [self.ids[mapped]]
+                direct_id = self.ids.get(mapped) if self.ignore_merges else None
+                if direct_id is not None and (not self.token_types or self.token_types[direct_id] not in (3, 4, 5)):
+                    got = [direct_id]
                 else:
                     got = []
                     for tok in self._bpe(mapped):
@@ -743,8 +743,8 @@ def extract(gguf_path, out_dir) -> dict:
                               if tk.pre_sequence
                               else "llama.cpp src/llama-vocab.cpp (LLAMA_VOCAB_PRE_TYPE_GPT4O), with tokenizer.json's "
                               "ignore_merges" if tk.pre_pattern == GPT4O_PATTERN
-                              else "llama.cpp src/llama-vocab.cpp (LLAMA_VOCAB_PRE_TYPE_QWEN35), with qwen4 "
-                              "ignore_merges" if tk.pre == "qwen4"
+                              else "llama.cpp src/llama-vocab.cpp (LLAMA_VOCAB_PRE_TYPE_QWEN35, ignore_merges)"
+                              if tk.pre == "qwen4"
                               else "llama.cpp src/llama-vocab.cpp (LLAMA_VOCAB_PRE_TYPE_CHATGLM4)" if tk.ignore_merges
                               else "llama.cpp src/llama-vocab.cpp (LLAMA_VOCAB_PRE_TYPE_QWEN2)"
                               if tk.pre_pattern == QWEN2_PATTERN

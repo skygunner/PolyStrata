@@ -41,6 +41,9 @@ class ModelCardSampling(unittest.TestCase):
     def setUpClass(cls):
         cls.tok = ByteTokenizer()
         cls.engine = Recording(cls.tok, "<think>\nhm\n</think>\n\nok", max_context=8192)
+        # the strata route's engine identity: Qwen4's MTP sampled-defaults exception applies to a real strata
+        # engine (one with an exe), not to the poly route or an unidentified mock
+        cls.engine.exe = "build-q4lite/strata"
         cls.svc = Service(cls.engine, cls.tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
         cls.httpd = serve(cls.svc, port=0)
         cls.base = f"http://127.0.0.1:{cls.httpd.server_address[1]}"

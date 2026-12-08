@@ -340,19 +340,25 @@ class SyntheticSets(unittest.TestCase):
         self.assertTrue(any("TQ1_0" in b for b in v["blockers"]), v["blockers"])
 
     def test_an_unknown_pre_tokenizer_is_case_c(self):
-        # 'qwen3' is a name no rule knows; 'qwen4' is accepted now (the qwen35 split with ignore_merges).
-        r = analyse(files_for("fn_unsloth_ud_q4_k_xl", "pre", lambda fs: fs[0]["metadata"].__setitem__("tokenizer.ggml.pre", "qwen3")),
+        r = analyse(files_for("fn_unsloth_ud_q4_k_xl", "pre", lambda fs: fs[0]["metadata"].__setitem__("tokenizer.ggml.pre", "qwen99")),
                     build_tokenizer=True)
         v = r["verdict"]
         self.assertEqual(v["case"], "C")
-        self.assertTrue(any("'qwen3'" in b and "pre" in b for b in v["blockers"]), v["blockers"])
+        self.assertTrue(any("'qwen99'" in b and "pre" in b for b in v["blockers"]), v["blockers"])
+
+    def test_qwen4_pre_tokenizer_is_accepted_and_builds(self):
+        r = analyse(files_for("fn_unsloth_ud_q4_k_xl", "pre-q4", lambda fs: fs[0]["metadata"].__setitem__("tokenizer.ggml.pre", "qwen4")),
+                    build_tokenizer=True)
+        self.assertEqual(r["tokenizer"]["pre_rule"], "qwen4")
+        self.assertEqual(r["tokenizer"]["problems"], [])
+        self.assertTrue(r["tokenizer"]["builds"]["ok"], r["tokenizer"]["builds"])
 
     def test_qwen4_pre_tokenizer_builds_and_roundtrips(self):
         def qwen4(files):
             files[0]["metadata"]["tokenizer.ggml.pre"] = "qwen4"
         r = analyse(files_for("fn_unsloth_ud_q4_k_xl", "qwen4-pre", qwen4), build_tokenizer=True)
         self.assertEqual(r["tokenizer"]["pre"], "qwen4")
-        self.assertEqual(r["tokenizer"]["pre_rule"], "qwen35")
+        self.assertEqual(r["tokenizer"]["pre_rule"], "qwen4")
         self.assertTrue(r["tokenizer"]["builds"]["ok"], r["tokenizer"]["builds"])
         self.assertIs(r["tokenizer"]["builds"]["roundtrip"], True)
         self.assertEqual(r["verdict"]["case"], "A", r["verdict"]["blockers"])

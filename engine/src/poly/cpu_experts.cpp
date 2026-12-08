@@ -1,16 +1,23 @@
 // src/poly/cpu_experts.cpp - see the header.
 #include "cpu_experts.hpp"
+#include "cpu_iq_avx2_8row.hpp"
+
+#if defined(__linux__)
+#include <pthread.h>
+#include <sched.h>
+#endif
 
 #include "strata/platform/cpu_relax.hpp"
-#include "strata/poly/cpu_topology.hpp"
 #include "strata/quant/act.hpp"
 #include "strata/quant/dot.hpp"
 #include "strata/quant/fp16.hpp"
+#include "strata/quant/isa.hpp"
 #include "strata/quant/types.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <numeric>
@@ -25,7 +32,7 @@ constexpr int kRowsPerTask = 32;
 constexpr int kRowsStep = 4;   // a gate and up task's rows are a multiple of this, from it up to kRowsPerTask
 constexpr int kRowsPerDownTask = 16;
 constexpr int kRowsOnCaller = 4;   // up to this many rows' activations are quantized by the caller's thread
-constexpr int kSpinsBeforeSleep = 4000;   // short spin (~120-200 us) before sleeping so host/control threads aren't starved
+constexpr int kSpinsBeforeSleep = 20000;   // about a millisecond of pause instructions
 
 namespace Q = strata::quant;
 
@@ -67,6 +74,7 @@ struct Rows {
     Q::DotRowsFn dots = nullptr;   // the same products for several activation rows at once, where there is one
     Q::DotX4Fn x4 = nullptr;       // four weight rows against one activation row, each value dot's bits, where there is one
     ActFn act = nullptr;
+    int weight_type = 0;   // GGML weight type id (for opt-in STRATA_POLY_CPU_IQ8=1 8-token AVX2/VNNI dispatch)
     int blck = 1;          // values a block of the weights
     int act_blck = 1;      // values a block of the activations
     size_t act_block = 4;  // bytes a block of the activations
@@ -76,6 +84,7 @@ struct Rows {
 
 Rows rows_of(int type) {
     Rows r;
+    r.weight_type = type;
     const Q::TypeInfo* t = Q::type_info(type);
     if (t == nullptr) return r;
     if (t->type == Q::Type::F32 || t->type == Q::Type::F16 || t->type == Q::Type::BF16) {
@@ -107,11 +116,19 @@ thread_local bool in_task = false;   // this thread is running a task of a batch
 
 constexpr int kUses = 8;   // an expert's uses taken together by the gate and up products
 
+std::atomic<int> g_cpu_iq8_override{-1};
+
 // s[q][k] = weight row q of the nr rows at w (row_bytes apart) times activation row a[k], for k < m: four rows a call
 // where the format has a four-row kernel and no several-activations kernel covers the uses, else a row a call.  Every
 // value is the bits of t.dot's for that pair, whichever way it is taken.
 void products(const Rows& t, int n, int nr, int m, float (*s)[kUses], const uint8_t* w, size_t row_bytes,
               const void* const* a) {
+    if (m >= 5 && (n % 256) == 0 && cpu_iq8_enabled() && cpu_iq8_supported(t.weight_type)) {
+        for (int q = 0; q < nr; ++q) {
+            cpu_iq8_dot_rows(t.weight_type, n, m, s[q], w + (size_t) q * row_bytes, a);
+        }
+        return;
+    }
     if (nr == 4 && t.x4 && !(m > 1 && t.dots)) {
         for (int k = 0; k < m; ++k) {
             float o[4];
@@ -129,6 +146,54 @@ void products(const Rows& t, int n, int nr, int m, float (*s)[kUses], const uint
 
 }  // namespace
 
+bool cpu_iq8_enabled() noexcept {
+    const int ov = g_cpu_iq8_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool env_on = [] {
+        const char* v = std::getenv("STRATA_POLY_CPU_IQ8");
+        return !(v != nullptr && v[0] == '0');
+    }();
+    return env_on;
+}
+
+void cpu_iq8_override(int mode) noexcept {
+    g_cpu_iq8_override.store(mode, std::memory_order_relaxed);
+}
+
+bool cpu_iq8_supported(int type) noexcept {
+#ifdef STRATA_POLY_HAVE_CPU_IQ8
+    if (!Q::isa_ok(Q::Isa::Avx2)) return false;
+    switch (type) {
+        case 16:  // IQ2_XXS
+        case 17:  // IQ2_XS
+        case 18:  // IQ3_XXS
+        case 21:  // IQ3_S
+        case 22:  // IQ2_S
+        case 23:  // IQ4_XS
+            return true;
+        default:
+            return false;
+    }
+#else
+    (void) type;
+    return false;
+#endif
+}
+
+void cpu_iq8_dot_rows(int type, int n, int m, float* out, const uint8_t* w_row, const void* const* act_rows) noexcept {
+#ifdef STRATA_POLY_HAVE_CPU_IQ8
+#ifdef STRATA_POLY_HAVE_CPU_IQ8_VNNI
+    if (Q::isa_ok(Q::Isa::AvxVnni)) {
+        detail::cpu_iq8_dot_rows_avxvnni(type, n, m, out, w_row, act_rows);
+        return;
+    }
+#endif
+    detail::cpu_iq8_dot_rows_avx2(type, n, m, out, w_row, act_rows);
+#else
+    (void) type; (void) n; (void) m; (void) out; (void) w_row; (void) act_rows;
+#endif
+}
+
 CpuDotX4 cpu_dot_x4(int type) {
     const Rows r = rows_of(type);
     CpuDotX4 out;
@@ -138,6 +203,117 @@ CpuDotX4 cpu_dot_x4(int type) {
 
 Workers::Workers(int threads) : busy_((size_t) std::max(threads - 1, 0)) {
     for (int i = 1; i < threads; ++i) th_.emplace_back([this, i] { loop(i - 1); });
+}
+
+int Workers::pin(const std::vector<int>& cpus) {
+    if (cpus.empty()) return 0;
+#if defined(__linux__)
+    int done = 0;
+    for (size_t i = 0; i < th_.size(); ++i) {
+        const int c = cpus[i % cpus.size()];
+        if (c < 0 || c >= CPU_SETSIZE) continue;
+        cpu_set_t set;
+        CPU_ZERO(&set);
+        CPU_SET(c, &set);
+        if (pthread_setaffinity_np(th_[i].native_handle(), sizeof set, &set) == 0) ++done;
+    }
+    return done;
+#else
+    return 0;
+#endif
+}
+
+bool parse_cpu_list(const std::string& s, std::vector<int>& out) {
+    out.clear();
+    size_t i = 0;
+    const auto number = [&](int& v) {
+        if (i >= s.size() || s[i] < '0' || s[i] > '9') return false;
+        long n = 0;
+        for (; i < s.size() && s[i] >= '0' && s[i] <= '9'; ++i) {
+            n = n * 10 + (s[i] - '0');
+            if (n > 1 << 20) return false;
+        }
+        v = (int) n;
+        return true;
+    };
+    while (i < s.size()) {
+        int a = 0, b = 0;
+        if (!number(a)) return false;
+        b = a;
+        if (i < s.size() && s[i] == '-') {
+            ++i;
+            if (!number(b) || b < a) return false;
+        }
+        for (int c = a; c <= b; ++c) out.push_back(c);
+        if (i < s.size()) {
+            if (s[i] != ',' || i + 1 == s.size()) return false;
+            ++i;
+        }
+    }
+    return !out.empty();
+}
+
+std::vector<int> worker_cpu_order(std::vector<CpuSlot> cpus) {
+    std::vector<int> order;
+    if (cpus.empty()) return order;
+    std::sort(cpus.begin(), cpus.end(), [](const CpuSlot& a, const CpuSlot& b) { return a.cpu < b.cpu; });
+    // the first performance core (or the first core of all where there is none): the caller's
+    int first = -1;
+    for (const CpuSlot& c : cpus)
+        if (!c.efficient) {
+            first = c.core;
+            break;
+        }
+    if (first < 0) first = cpus.front().core;
+    std::vector<int> seen, firsts, efficient, seconds, own;
+    for (const CpuSlot& c : cpus) {
+        if (c.core == first) {
+            own.push_back(c.cpu);
+        } else if (c.efficient) {
+            efficient.push_back(c.cpu);
+        } else if (std::find(seen.begin(), seen.end(), c.core) == seen.end()) {
+            seen.push_back(c.core);
+            firsts.push_back(c.cpu);
+        } else {
+            seconds.push_back(c.cpu);
+        }
+    }
+    for (const std::vector<int>* v : {&firsts, &efficient, &seconds, &own}) order.insert(order.end(), v->begin(), v->end());
+    return order;
+}
+
+std::vector<CpuSlot> cpu_slots() {
+    std::vector<CpuSlot> out;
+#if defined(__linux__)
+    cpu_set_t may;
+    if (sched_getaffinity(0, sizeof may, &may) != 0) return out;
+    const auto read_int = [](const std::string& path, int& v) {
+        FILE* f = std::fopen(path.c_str(), "r");
+        if (!f) return false;
+        const bool ok = std::fscanf(f, "%d", &v) == 1;
+        std::fclose(f);
+        return ok;
+    };
+    std::vector<int> atom;   // a hybrid Intel CPU's efficiency cores (the cpu_atom PMU's CPUs)
+    if (FILE* f = std::fopen("/sys/devices/cpu_atom/cpus", "r")) {
+        char buf[512] = {};
+        if (std::fgets(buf, sizeof buf, f)) {
+            std::string s(buf);
+            while (!s.empty() && (s.back() == '\n' || s.back() == ' ')) s.pop_back();
+            if (!parse_cpu_list(s, atom)) atom.clear();
+        }
+        std::fclose(f);
+    }
+    for (int c = 0; c < CPU_SETSIZE; ++c) {
+        if (!CPU_ISSET(c, &may)) continue;
+        const std::string dir = "/sys/devices/system/cpu/cpu" + std::to_string(c) + "/topology/";
+        int core = c, pkg = 0;
+        read_int(dir + "core_id", core);
+        read_int(dir + "physical_package_id", pkg);
+        out.push_back({c, pkg * 65536 + core, std::find(atom.begin(), atom.end(), c) != atom.end()});
+    }
+#endif
+    return out;
 }
 
 Workers::~Workers() {
@@ -175,7 +351,8 @@ bool Workers::drain(Batch& b) {
 // posted_ moves.  Going round the finished batch instead, the workers kept run() off the CPU for the rest of
 // their time slices, every batch.
 void Workers::loop(int i) {
-    lower_background_thread_priority();
+    // Keep Workers at normal priority: Workers::run() busy-spins at normal priority waiting on b.left,
+    // so demoting workers to THREAD_PRIORITY_BELOW_NORMAL causes priority inversion on Windows.
     std::atomic<int>& busy = busy_[(size_t) i].on;
     int idle = 0;
     uint32_t seen = posted_.load() - 1;   // the count at which this worker last found nothing to do
@@ -243,7 +420,7 @@ Aside::~Aside() {
 // It pauses between functions, as an idle worker does, and sleeps once that has gone on for long: the next comes a
 // few hundred microseconds after the last while a model answers.
 void Aside::loop() {
-    lower_background_thread_priority();
+    // Keep Aside at normal priority: Aside::finish() busy-spins at normal priority waiting on done_.
     uint32_t seen = 0;
     int idle = 0;
     while (true) {
@@ -623,10 +800,25 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
 
         static thread_local std::vector<float> one;   // an output value of every use, for each of up to four rows
         one.resize((size_t) 4 * n);
+        const bool iq8_down = (n_ff % 256) == 0 && cpu_iq8_enabled() && cpu_iq8_supported(d_type);
         for (int r = r0; r < r1;) {
             const int nr = td.x4 && r + 4 <= r1 ? 4 : 1;   // four rows a call where the format has a four-row kernel
             for (int u = 0; u < n_run; ++u) {
                 const uint8_t* down = experts[byp[runp[u]]].down + (size_t) r * d_row;
+                if (iq8_down && runp[u + 1] - runp[u] >= 5) {
+                    for (int i = runp[u]; i < runp[u + 1];) {
+                        const int m = std::min(kUses, runp[u + 1] - i);
+                        const void* a[kUses];
+                        for (int k = 0; k < m; ++k) a[k] = hqp + (size_t) byp[i + k] * h_bytes;
+                        for (int q = 0; q < nr; ++q) {
+                            float o[kUses];
+                            cpu_iq8_dot_rows(d_type, n_ff, m, o, down + (size_t) q * d_row, a);
+                            for (int k = 0; k < m; ++k) one[(size_t) q * n + byp[i + k]] = o[k];
+                        }
+                        i += m;
+                    }
+                    continue;
+                }
                 if (multirow_down && rows > 1 && nr == 1 && td.dots && runp[u + 1] - runp[u] > 1) {
                     for (int i = runp[u]; i < runp[u + 1];) {
                         const int m = std::min(kUses, runp[u + 1] - i);

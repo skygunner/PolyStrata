@@ -741,16 +741,18 @@ class SmallerModelCatalog(unittest.TestCase):
 
     def test_uses_shared_family_sizes_and_filenames(self):
         catalog = M.smaller_model_catalog()
-        self.assertEqual(set(catalog), {f for f,d in setup.FAMILIES.items() if d.get("engine")=="poly"})
+        shared = {**setup.FAMILIES, **setup.QWEN4_FAMILIES}
+        self.assertEqual(set(catalog), {f for f,d in shared.items() if d.get("engine")=="poly"})
         for family, entry in catalog.items():
             self.assertTrue(entry["metal_ready"])
             self.assertFalse(entry["model_validated"])
             self.assertEqual(set(entry["models"]), set(setup.family_models(family)))
             for model, spec in entry["models"].items():
-                self.assertEqual(spec["files"][0], setup.model_file(setup.FAMILIES[family], model, 1))
+                self.assertEqual(spec["files"][0], setup.model_file(shared[family], model, 1))
                 self.assertGreater(spec["download_gb"], 0)
         self.assertIn("QAD-Q4_0", catalog["lfm25"]["models"])
         self.assertIn("APEX-I-MINI", catalog["ornith"]["models"])
+        self.assertIn("UD-IQ2_XS", catalog["qwen4"]["models"])
 
     def test_listing_needs_no_hardware_or_downloads(self):
         with mock.patch.object(M.S, "say") as say, \
@@ -767,10 +769,11 @@ class SmallerModelSetup(unittest.TestCase):
 
     def test_existing_files_keep_shared_server_features(self):
         from contextlib import ExitStack
+        shared = {**setup.FAMILIES, **setup.QWEN4_FAMILIES}
         for family, model in [(f,m) for f in M.MAC_POLY_FAMILIES for m in setup.family_models(f)]:
             with self.subTest(family=family, model=model), tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
                 root = Path(tmp)
-                fam = setup.FAMILIES[family]
+                fam = shared[family]
                 spec = setup.family_models(family)[model]
                 names = [setup.model_file(fam, model, i) for i in range(1, setup.model_shards(fam, model)+1)]
                 if spec.get("draft_model"):
@@ -932,13 +935,96 @@ class SmallerModelSetup(unittest.TestCase):
             download.assert_not_called()
 
 
+class Qwen4GsqTable(unittest.TestCase):
+    """The GSQ-RCO sizes' shard 2 is the Q8_0 n-gram table, one file every qwen4 tier can share (it is Unsloth's
+    UD-Q6_K_XL / UD-Q8_K_XL shard 2 too): setup_mac.py links a copy that is already on the disk and fetches it from
+    ngram/ only when there is none."""
+
+    def setUp(self):
+        no_feed(self)
+
+    def _install(self, root: Path, stack, download_effect=None):
+        """setup_poly for the GSQ-RCO family with every outside call patched; returns (rc, download mock)."""
+        def patch(obj, name, **kw):
+            return stack.enter_context(mock.patch.object(obj, name, **kw))
+        args = {"ram_gb": 64, "perf_cores": 8, "chip": "M4"}
+        patch(M, "ROOT", new=root); patch(setup, "_CONTROL_HOME", new=root)
+        patch(setup, "feed_models_setup"); patch(M, "mac_configs", return_value=[])
+        patch(setup, "data_folder", return_value=(root, [])); patch(setup, "free_gb", return_value=1000)
+        patch(setup, "pip_install"); patch(setup, "llama_override", return_value=root / "llama")
+        patch(M, "build_engine", return_value=root / "strata-poly")
+        patch(setup, "verify_sha256"); patch(setup, "check_shards"); patch(setup, "run")
+        patch(setup, "find_in", return_value=None)
+        download = patch(setup, "download", **({"side_effect": download_effect} if download_effect else {}))
+        patch(setup, "write_setup_config"); patch(setup, "write_run_script", return_value=root / "run.sh")
+        for name in ("say", "ok", "step", "warn"):
+            patch(setup, name)
+        patch(M, "start", side_effect=AssertionError("no start"))
+        return download, args
+
+    def test_a_table_another_qwen4_tier_has_is_linked_not_downloaded(self):
+        import argparse
+        from contextlib import ExitStack
+        fam = setup.QWEN4_FAMILIES["qwen4-gsq"]
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+            root = Path(tmp)
+            models = root / "models"
+            other = models / (fam["tag"] + "UD-Q8_K_XL")
+            other.mkdir(parents=True)
+            sibling = other / "Qwen4-35B-A3B-UD-Q8_K_XL-00002-of-00002.gguf"
+            sibling.write_bytes(b"table")
+            setup.mark(sibling, f"sha256 {setup.QWEN4_GSQ_FILES[setup.QWEN4_FAMILIES['qwen4-gsq']['shard2_file']][1]}")
+            first = models / (fam["tag"] + "IQ3_XXS") / setup.model_file(fam, "IQ3_XXS", 1)
+            first.parent.mkdir(parents=True)
+            first.write_bytes(b"fixture")
+            a = argparse.Namespace(family="qwen4-gsq", model="IQ3_XXS", yes=True, context=8192, vision="no",
+                                   models_dir=str(models), gguf_dir=None, update=False, build=False,
+                                   no_download_models=False, no_start=True, port=0, parallel=1,
+                                   conversation_cache_mib=None, vram_reserve_mib=None, browser=False,
+                                   host=None, api_key=None, vision_tokens=None)
+            download, args = self._install(root, stack)
+            stack.enter_context(mock.patch.object(setup, "done",
+                                                 side_effect=lambda p: Path(p) == first))
+            rc = M.setup_poly(a, args, root / "data", [])
+            self.assertEqual(rc, 0)
+            download.assert_not_called()      # the identical table is on the disk: no 21.8 GB fetched from ngram/
+            linked = first.parent / setup.model_file(fam, "IQ3_XXS", 2)
+            self.assertTrue(linked.is_file(), linked)
+            self.assertEqual(linked.stat().st_ino, sibling.stat().st_ino, "a hardlink, not a copy")
+
+    def test_a_missing_table_comes_from_the_ngram_folder(self):
+        from contextlib import ExitStack
+        fam = setup.QWEN4_FAMILIES["qwen4-gsq"]
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+            root = Path(tmp)
+            models = root / "models"
+            first = models / (fam["tag"] + "IQ3_XXS") / setup.model_file(fam, "IQ3_XXS", 1)
+            first.parent.mkdir(parents=True)
+            first.write_bytes(b"fixture")
+            import argparse
+            download, args = self._install(root, stack)
+            shard1 = setup.model_file(fam, "IQ3_XXS", 1)
+            stack.enter_context(mock.patch.object(setup, "done",
+                                                 side_effect=lambda p: str(p).endswith(shard1)))
+            a = argparse.Namespace(family="qwen4-gsq", model="IQ3_XXS", yes=True, context=8192, vision="no",
+                                   models_dir=str(models), gguf_dir=None, update=False, build=False,
+                                   no_download_models=False, no_start=True, port=0, parallel=1,
+                                   conversation_cache_mib=None, vram_reserve_mib=None, browser=False,
+                                   host=None, api_key=None, vision_tokens=None)
+            rc = M.setup_poly(a, args, root / "data", [])
+            self.assertEqual(rc, 0)
+            url, path = download.call_args.args
+            self.assertTrue(url.endswith("/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf"), url)
+            self.assertEqual(Path(path).name, setup.model_file(fam, "IQ3_XXS", 2))
+
+
 class FullCatalog(unittest.TestCase):
     def setUp(self):
         no_feed(self)
 
     def test_every_family_and_quant_uses_the_shared_catalog(self):
         catalog = M.model_catalog()
-        families = {**setup.FAMILIES, **setup.OWN_PATH_FAMILIES}
+        families = {**setup.FAMILIES, **setup.OWN_PATH_FAMILIES, **setup.QWEN4_FAMILIES}
         self.assertEqual(set(catalog), set(families))
         for family, fam in families.items():
             models = fam["models"] if family in setup.OWN_PATH_FAMILIES else setup.family_models(family)
@@ -949,6 +1035,7 @@ class FullCatalog(unittest.TestCase):
                                      [setup.model_file(fam, model, i) for i in range(1, setup.model_shards(fam, model)+1)])
         self.assertEqual(catalog["qwen36-strata"]["metal_engine"], "strata-q36")
         self.assertEqual(catalog["qwen36"]["metal_engine"], "strata-poly")
+        self.assertEqual(catalog["qwen4"]["metal_engine"], "strata-poly")
 
     def test_native_families_keep_assets_and_saved_identity(self):
         import json
@@ -1061,6 +1148,66 @@ class RepackTypeSizes(unittest.TestCase):
         import metal_repack
         for type_id in (143, 144, 145, 146):   # PTQ1_0, TQ2_T, TQK6, TQK7 (agentionai's Gyro trellis blocks)
             self.assertIn(type_id, metal_repack.TYPE_SIZE)
+
+
+class CustomGgufMac(unittest.TestCase):
+    """#414: setup_mac.py handles --custom-gguf cleanly instead of ignoring it and downloading default Qwen."""
+
+    def test_custom_gguf_poly_family_wires_local_file_without_downloading(self):
+        from contextlib import ExitStack
+        no_feed(self)
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+            root = Path(tmp)
+            eng_root = root / "engine"
+            eng_root.mkdir()
+            (root / "terminal" / "data").mkdir(parents=True)
+            (root / "terminal" / "data" / "expert-profile-inkling-mini.txt").write_text("", encoding="utf-8")
+            gguf = root / "My-Inkling2-Mini-IQ3_M.gguf"
+            gguf.write_bytes(b"fixture")
+            def patch(obj, name, **kw):
+                return stack.enter_context(mock.patch.object(obj, name, **kw))
+            patch(M, "ROOT", new=eng_root)
+            patch(setup, "_CONTROL_HOME", new=root)
+            patch(M, "mac_configs", return_value=[])
+            patch(M, "mac_info", return_value={"chip": "Apple M3 Max", "ram_gb": 128.0, "macos": "27.3", "arm64": True, "clt": "/tools", "perf_cores": 12})
+            patch(setup, "data_folder_for", return_value=(root, []))
+            patch(setup, "free_gb", return_value=1000)
+            patch(setup, "llama_override", return_value=None)
+            patch(setup, "find_in", return_value=None)
+            patch(setup, "resolve_custom_gguf", return_value=("inkling", "IQ3_M", [gguf]))
+            patch(M, "build_engine", return_value=root / "strata-poly")
+            patch(setup, "download", side_effect=AssertionError("must not download"))
+            for name in ("pip_install", "check_shards", "run", "say", "ok", "warn", "step"):
+                patch(setup, name)
+            patch(M.P, "read_headers", return_value=([], None))
+            patch(M.P, "estimate", return_value={"status": "fits"})
+            patch(M.P, "report")
+            write = patch(setup, "write_setup_config")
+            patch(setup, "write_run_script", return_value=root / "run.sh")
+            rc = M.main(["--custom-gguf", str(gguf), "--context", "131072", "--vision", "no", "--port", "8082", "--yes", "--no-start"])
+            self.assertEqual(rc, 0)
+            cfg_path, cfg = write.call_args.args
+            self.assertEqual(cfg["args"][cfg["args"].index("--model") + 1], str(gguf))
+            self.assertEqual(cfg["args"][cfg["args"].index("--max-context") + 1], "131072")
+            self.assertEqual(cfg["port"], 8082)
+            self.assertEqual(cfg["model_name"], "my-inkling2-mini-iq3_m")
+            self.assertEqual(cfg["display_name"], "My-Inkling2-Mini-IQ3_M")
+            self.assertIn("my-inkling2-mini-iq3_m", cfg_path.name.lower())
+
+    def test_custom_gguf_rejects_unsupported_family_instead_of_downloading_qwen(self):
+        no_feed(self)
+        with tempfile.TemporaryDirectory() as tmp:
+            gguf = Path(tmp) / "other.gguf"
+            gguf.write_bytes(b"fixture")
+            with mock.patch.object(setup, "resolve_custom_gguf", return_value=("qwen", "IQ3_S", [gguf])), \
+                    mock.patch.object(setup, "download", side_effect=AssertionError("must not download")):
+                with self.assertRaises(SystemExit):
+                    M.main(["--custom-gguf", str(gguf), "--yes", "--no-start"])
+
+    def test_custom_gguf_conflicts_with_gguf_dir(self):
+        no_feed(self)
+        with self.assertRaises(SystemExit):
+            M.main(["--custom-gguf", "a.gguf", "--gguf-dir", "dir", "--yes", "--no-start"])
 
 
 if __name__ == "__main__":

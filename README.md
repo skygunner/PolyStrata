@@ -2,7 +2,7 @@
 
 **English** · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · [Deutsch](README.de.md) · [Français](README.fr.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · [Türkçe](README.tr.md)
 
-**Qwen4-35B-A3B on this fork** — The `qwen4-35b-dev` branch runs the Strata engine with the model’s Q8_0 MTP drafter. See the [setup and upgrade guide](docs/QWEN4.md#quick-start) and the [comparison with upstream](docs/QWEN4_ENGINE_PATHS.md).
+**Qwen4-35B-A3B on this fork** — The `qwen4-35b-dev` branch runs the Strata project's engine with the model’s Q8_0 MTP drafter. See the [setup and upgrade guide](docs/QWEN4.md#quick-start) and the [comparison with upstream](docs/QWEN4_ENGINE_PATHS.md).
 
 <p align="center"><b>Run large AI models on your own PC</b><br>
 Qwen3.8-Flash-Next, Hy4-Flash, GLM 5.3 Flash, DeepSeek V4 Flash, LFM2.5, Flint, Qwen3.6, Clover, Ornith 1.5, Gemma 4, Tiel Coder, MiniCPM-V and Kolibri 1 · free and open source</p>
@@ -56,6 +56,9 @@ with an 8 GB card as well, and Groot on a PC with an 8 GB RTX 5060.
   most of which stays in RAM beside a small card.
 - **[Hy4-Flash](https://github.com/Niko1221/Strata/releases/tag/v0.2.18)** by Tencent, 220B-A12B, on the Strata project's own engine (`strata-hy4`): a file of 130 to
   181 GB, from 64 GB of RAM with an 8 GB card. It also reads pictures.
+- **[Qwen4-35B-A3B](docs/models/qwen4.md)** by Qwen, 35B-A3B (40 layers + PLE n-gram table), on `strata-poly` (`--family qwen4`, Windows/Linux CUDA & HIP, and macOS Apple Silicon Metal):
+  24.5 to 62.3 GB across Unsloth's Dynamic GGUFs (16 to 48 GB RAM), with compact thinking, tool calling, vision, embedded MTP and DFlash2 (measured up to 305 tokens/s on RTX PRO 6000 Blackwell `UD-Q4_K_XL`, 314 tokens/s on RTX 4090 D `UD-IQ2_XS`, 72 tokens/s on RTX 5060 Laptop 8 GB, and 158 tokens/s on Apple M5 Ultra Metal; AMD HIP source-portable, hardware run pending).
+  ISTA-DASLab's 2-3 bit GSQ-RCO builds of the same model are `--family qwen4-gsq` (IQ2_S, Q2_K_XL, IQ3_XXS, IQ3_S; their sizes are read from the pinned headers and not yet measured on our hardware).
 
 The server can change between installed models while it runs ([how](docs/BACKENDS.md#changing-the-model)).
 

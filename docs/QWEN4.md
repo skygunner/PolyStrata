@@ -407,10 +407,12 @@ and keeps the generic Qwen words. The same dialect applies to the run config, th
 and the tokenizer is read before the config's effort value is validated, so a Qwen4 config with `xhigh` loads.
 
 **Sampling with MTP.** For other models, an MTP request that names no sampling stays greedy (#3354), so drafts are
-not silently disabled by card defaults. Qwen4 is the exception: its model-card sampling applies with the drafter too —
-thinking `temperature 1.0, top_p 0.95, top_k 20`; non-thinking `temperature 0.7, top_p 0.80, top_k 20,
-presence_penalty 1.5`. Explicit request fields, shared settings and the config's sampling block still win over the
-card, and an explicit `temperature: 0` is still greedy. `GET /props` reports the same defaults the generation path uses.
+not silently disabled by card defaults. Qwen4 **on the strata engine** is the exception: its model-card sampling applies
+with the drafter too — thinking `temperature 1.0, top_p 0.95, top_k 20`; non-thinking `temperature 0.7, top_p 0.80,
+top_k 20, presence_penalty 1.5`. (The `strata-poly` route keeps #3354's greedy under MTP; the exception is scoped to a
+real strata engine, identified by its exe, so the two routes keep their own validated behaviour.) Explicit request
+fields, shared settings and the config's sampling block still win over the card, and an explicit `temperature: 0` is
+still greedy. `GET /props` reports the same defaults the generation path uses.
 
 **`preserve_thinking` is two different things.** Qwen4's chat template preserves reasoning that the *client* already
 sends back in the history. Separately, the server can remember this session's reasoning and restore it when the client

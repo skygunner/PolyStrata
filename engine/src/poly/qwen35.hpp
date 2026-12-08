@@ -7,6 +7,7 @@
 // attention, guesses a token ahead.
 #pragma once
 
+#include "basinkv.hpp"
 #include "engine.hpp"
 #include "gdn_mma_control.hpp"
 
@@ -19,6 +20,7 @@ public:
     void save_card_rows(int64_t first, int64_t n, uint8_t* dst) override;
     void load_card_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) override;
     bool sees() const override { return !clover_; }
+    bool card_cache_bias() const override { return true; }
 
 protected:
     void load_geometry() override;
@@ -44,6 +46,7 @@ protected:
     void prefetch_layer(int il, int n) override;
     void output_rows(int first, int rows, float* h) override;
     void route(int il, const float* logits, int32_t token, int* ids, float* w, float* tmp) const override;
+    void slots_moved() override;
     bool route_card(int il, int n, int32_t* ids, float* w) override;
     void moe_shared(const Layer& L, int il, int n) override;
     void block_attend(int64_t pos, int n) override;
@@ -54,6 +57,13 @@ protected:
     int64_t turn(int64_t row) const override;
     int block_mask() const override { return mask_; }
     void route_block(int il, float* scores, int n) override;
+    void on_reset() override;
+    void on_keep_truncate(int64_t new_pos, int kept, int win) override;
+    void on_after_keep(int64_t new_pos) override;
+    bool can_record(int n) const override;
+    void on_before_capture() override;
+    void on_end_capture() override;
+    void on_graph_launch() override;
 
 private:
     /// A layer's weights beside the ones every architecture has (Layer), and its places in the state and caches.
@@ -94,6 +104,7 @@ private:
         block_q4_0* h_k_q4     = nullptr;
         block_q4_0* h_v_q4     = nullptr;
         int next_attn = -1;   ///< for a layer: the next attention layer (kv-resident's prefetch target), or -1
+        int basin_layer = -1; ///< index into basinkv_ for full-attention layers when --basinkv is enabled
         Dev sh_gate_inp;   ///< the shared expert's gate
     };
 
@@ -118,6 +129,7 @@ private:
     }
     /// The attention reads Q8_0 codes: a q8_0 cache, or a q4_0 one whose rows are dequantized to them.
     bool codes_read() const { return opt_.kv_format == KvFmt::kQ8_0 || opt_.kv_format == KvFmt::kQ4_0; }
+    bool basinkv_on() const { return opt_.basinkv; }
 
     void gdn(Block& B, int n);
     void gdn_block_pass(Block& B, int n);
@@ -128,6 +140,8 @@ private:
     void store_ring(Block& B, int64_t pos, int n, const float* k, const float* v);
     void attn_run(Block& B, int il, int64_t pos, int n, bool whole);
     void attn_stream(Block& B, int il, int64_t pos, int n, bool whole, const float* q, float* out);
+    void attn_basinkv(Block& B, int il, int64_t pos, int n, bool whole);
+    void attn_basinkv_exact(Block& B, int64_t pos, int n, bool whole, const float* q, float* out);
     void attn_piece(const float* q, const uint16_t* kc, const uint16_t* vc, Kvq8 kq8, Kvq8 vq8, int64_t pos, int n,
                     bool whole, float* out, float* ml_out, bool fd);
     void start_kv_stage_dma(const Block& B, int buf, int64_t row0, int m, bool wait_store = false);
@@ -158,6 +172,7 @@ private:
     float *proj_ = nullptr, *qkv_ = nullptr, *z_ = nullptr, *alpha_ = nullptr, *beta_ = nullptr, *gated_ = nullptr;
     float *qg_ = nullptr, *q_ = nullptr, *kraw_ = nullptr, *k_ = nullptr, *v_ = nullptr, *att_ = nullptr,
           *score_ = nullptr, *sg_ = nullptr;
+    float* cache_b_ = nullptr;   ///< --cache-bias: each layer's pick bias for the card (slots_moved())
     float* awork_ = nullptr;   ///< a prompt batch's attention (attend_batch)
     float* q8w_ = nullptr;             ///< a q8 prompt batch's K and V blocks, dequantized to fp16 (kwork | vwork)
     size_t work_halves_ = 0;           ///< the halves of each of q8w_'s two halves (kQ8WorkRows rows at most)
@@ -179,6 +194,11 @@ private:
     block_q4_0* q4_stage_k_ = nullptr;   ///< q4_0 rows written in one step, then dequantized into the ring
     block_q4_0* q4_stage_v_ = nullptr;
     int q4_stage_srows_ = 0;     ///< the rows those staging buffers hold
+    // --basinkv: sparse KV offload & lookahead prefetch pool + shared FP16 staging buffer for exact prefill
+    std::unique_ptr<BasinKvPool> basinkv_;
+    uint16_t* basin_stage_k_ = nullptr;
+    uint16_t* basin_stage_v_ = nullptr;
+    int basin_stage_rows_ = 0;
 
 };
 

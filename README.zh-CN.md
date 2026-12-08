@@ -2,7 +2,7 @@
 
 [English](README.md) · **简体中文** · [日本語](README.ja.md) · [Deutsch](README.de.md) · [Français](README.fr.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · [Türkçe](README.tr.md)
 
-**本 fork 的 Qwen4-35B-A3B 支持** — `qwen4-35b-dev` 分支使用 Strata 引擎和模型的 Q8_0 MTP 草稿层。参见[安装与升级指南](docs/QWEN4.zh-CN.md#quick-start)和[与上游实现的对比](docs/QWEN4_ENGINE_PATHS.zh-CN.md)。
+**本 fork 的 Qwen4-35B-A3B 支持** — `qwen4-35b-dev` 分支使用 Strata 项目的引擎和模型的 Q8_0 MTP 草稿层。参见[安装与升级指南](docs/QWEN4.zh-CN.md#quick-start)和[与上游实现的对比](docs/QWEN4_ENGINE_PATHS.zh-CN.md)。
 
 <p align="center"><b>在你自己的电脑上运行大型 AI 模型</b><br>
 Qwen3.8-Flash-Next、Hy4-Flash、GLM 5.3 Flash、DeepSeek V4 Flash、LFM2.5、Flint、Qwen3.6、Clover、Ornith 1.5、Gemma 4、Tiel Coder、MiniCPM-V 和 Kolibri 1 · 免费开源</p>
