@@ -168,14 +168,27 @@ command -v nvcc >/dev/null 2>&1 || die "nvcc not found. Install the CUDA toolkit
 # RTX 3080 Ti; what matters is the FREE memory, because other workloads may already hold some.
 GPU_CSV="$(nvidia-smi -i 0 --query-gpu=memory.total,memory.free,compute_cap --format=csv,noheader,nounits)"
 IFS=', ' read -r VRAM_MIB VRAM_FREE_MIB COMPUTE_CAP <<< "$GPU_CSV"
+# An 11 GB Turing (11264 MiB total) cannot offer 11264 MiB FREE: the display holds ~180 MiB. Scale the serving
+# floor to the card (a 12 GB card keeps the tested 11264); --expert-cache auto sizes to what is actually free.
+VRAM_NEED_MIB=$(( VRAM_MIB - 768 )); [ "$VRAM_NEED_MIB" -gt 11264 ] && VRAM_NEED_MIB=11264
 if [ "$SERVE" -eq 1 ]; then
-  [ "${VRAM_FREE_MIB:-0}" -ge 11264 ] || die "GPU 0 has only ${VRAM_FREE_MIB:-0} MiB free; this model needs about 11264 MiB free (tested on a 12 GB / 12288 MiB card). Free the GPU or use a bigger card."
+  [ "${VRAM_FREE_MIB:-0}" -ge "$VRAM_NEED_MIB" ] || die "GPU 0 has only ${VRAM_FREE_MIB:-0} MiB free; serving needs about ${VRAM_NEED_MIB} MiB free on this ${VRAM_MIB} MiB card. Free the GPU or use a bigger card."
 else
   # Building needs no VRAM, and a running service holds most of it: --build-only and --update must still work.
-  echo "note: GPU 0 has ${VRAM_FREE_MIB:-0} MiB free; serving needs about 11264 MiB (re-checked before a start)."
+  echo "note: GPU 0 has ${VRAM_FREE_MIB:-0} MiB free; serving needs about ${VRAM_NEED_MIB} MiB (re-checked before a start)."
 fi
 CUDA_ARCH="${QWEN4_CUDA_ARCH:-${COMPUTE_CAP//./}}"
 CUDA_ARCH="${CUDA_ARCH}-real;${CUDA_ARCH}-virtual"
+# A binary built for another arch (e.g. sm_86) has no kernel image for this card and fails at the first launch.
+# Rebuild when the cached build lacks the detected architecture, so moving the checkout between cards just works.
+ARCH_BASE="${COMPUTE_CAP//./}"
+if [ -x "$ENGINE" ] && [ -f "$ROOT/build-q4lite/CMakeCache.txt" ]; then
+  CACHED_ARCH="$(grep -m1 '^CMAKE_CUDA_ARCHITECTURES:' "$ROOT/build-q4lite/CMakeCache.txt" | cut -d= -f2)"
+  case ";${CACHED_ARCH};" in
+    *";${ARCH_BASE}-real;"*|*";${ARCH_BASE}-virtual;"*|*";${ARCH_BASE};"*) : ;;
+    *) REBUILD=1; echo "note: cached build '${CACHED_ARCH}' has no sm_${ARCH_BASE} image; rebuilding for this card." ;;
+  esac
+fi
 RAM_GIB=$(( $(awk '/MemTotal/{print $2}' /proc/meminfo) / 1048576 ))
 [ "$RAM_GIB" -ge 30 ] || die "System RAM is ${RAM_GIB} GiB; 32 GB or more is required (46 GiB tested)."
 RAM_AVAIL_GIB=$(( $(awk '/MemAvailable/{print $2}' /proc/meminfo) / 1048576 ))
@@ -320,6 +333,18 @@ if [ "$REBUILD" -eq 1 ] || [ ! -x "$ENGINE" ]; then
   cmake --build "$ROOT/build-q4lite" --target strata -j"$(nproc)"
 fi
 
+# The CPU picture reader (strata-vision) is its own project, built without CUDA so the encoder runs on the CPU and
+# leaves the whole card to the engine (on an 11 GB card a resident GPU encoder halves prompt speed). Idempotent;
+# a failure here is not fatal: the run config only adds vision when the binary exists.
+VISION_EXE="$ROOT/build-vision/bin/strata-vision"
+if [ "$REBUILD" -eq 1 ] || [ ! -x "$VISION_EXE" ]; then
+  say "Building the CPU vision encoder (strata-vision)"
+  cmake -G Ninja -S "$ROOT/terminal/tools/vision" -B "$ROOT/build-vision" -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_C_COMPILER=gcc-14 -DCMAKE_CXX_COMPILER=g++-14 \
+    && cmake --build "$ROOT/build-vision" --target strata-vision -j"$(nproc)" \
+    || echo "note: strata-vision build failed; continuing without the picture reader (text only)."
+fi
+
 if [ ! -f "$MODEL_DIR/$TRUNK" ]; then
   say "1/4 Writing the 40-layer trunk view (quantized bytes are copied, not requantized)"
   "$PY" "$ROOT/terminal/tools/qwen4_split_gguf.py" --gguf "$MODEL_DIR/$SHARD1" --out "$MODEL_DIR/$TRUNK"
@@ -342,22 +367,36 @@ if [ "$MTP_OK" -eq 0 ]; then
 fi
 
 say "Writing the run config"
-"$PY" - "$ROOT" "$MODEL_DIR" "$PACK_DIR" "$CONFIG" "$SHARED" "$HOST" "$PORT" <<'PY'
-import json, sys
+"$PY" - "$ROOT" "$MODEL_DIR" "$PACK_DIR" "$CONFIG" "$SHARED" "$HOST" "$PORT" "$ARCH_BASE" "$VRAM_MIB" "$VISION_EXE" "$MODEL_DIR/mmproj-F16.gguf" "$MODEL_DIR/$SHARD1" <<'PY'
+import json, os, sys
 from pathlib import Path
-root, m, p, cfg_path, shared_path, host, port = sys.argv[1:]
+root, m, p, cfg_path, shared_path, host, port, arch_base, vram_mib, vision_exe, mmproj, shard1 = sys.argv[1:]
+# Turing (sm_75) or any card under 12 GB: int8 KV streaming + an auto-sized expert cache fit the smaller VRAM, and
+# the bitwise Turing kernel series is opt-in (STRATA_SM75_PERF). Larger cards keep the full-resident --kv-grow path.
+low_vram = arch_base == "75" or int(vram_mib) < 12288
+trunk = str(Path(m) / "trunk40/Qwen4-35B-A3B-UD-IQ4_XS-trunk40.gguf")
+args = [
+    "--pack", str(Path(p)),
+    "--native", trunk,
+    "--native-dense-gguf", trunk,
+    "--ple-gguf", str(Path(m) / "UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf"),
+    "--expert-profile", str(Path(p) / "expert-profile.bin"),
+    "--mtp", str(Path(p) / "mtp-rt"),
+    "--spec", "2", "--prefill", "auto", "--max-context", "131072",
+]
+env = {}
+if low_vram:
+    args += ["--kv", "int8", "--kv-resident", "32768", "--expert-cache", "auto", "--vram-reserve-mib", "512"]
+    env["STRATA_SM75_PERF"] = "1"
+else:
+    args += ["--kv-grow", "--vram-reserve-mib", "512"]
+# The picture reader on the CPU (gpu:false) leaves the whole card to the engine; added only when it was built.
+vision_on = low_vram and Path(vision_exe).is_file() and Path(mmproj).is_file()
+if vision_on:
+    args.append("--vision")
 cfg = {
     "exe": str(Path(root) / "build-q4lite/strata"),
-    "args": [
-        "--pack", str(Path(p)),
-        "--native", str(Path(m) / "trunk40/Qwen4-35B-A3B-UD-IQ4_XS-trunk40.gguf"),
-        "--native-dense-gguf", str(Path(m) / "trunk40/Qwen4-35B-A3B-UD-IQ4_XS-trunk40.gguf"),
-        "--ple-gguf", str(Path(m) / "UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf"),
-        "--expert-profile", str(Path(p) / "expert-profile.bin"),
-        "--mtp", str(Path(p) / "mtp-rt"),
-        "--spec", "2", "--prefill", "auto",
-        "--max-context", "131072", "--kv-grow", "--vram-reserve-mib", "512",
-    ],
+    "args": args,
     "cwd": str(Path(root)),
     "tokenizer": str(Path(p) / "tokenizer"),
     "model_name": "qwen4-35b-a3b-ud-iq4_xs",
@@ -367,6 +406,13 @@ cfg = {
     "port": int(port), "gpu": 0, "host": host,
     "open_browser": False, "answer_room": True, "reasoning_budget_tokens": 512,
 }
+if env:
+    cfg["env"] = env
+if vision_on:
+    cfg["vision"] = {
+        "exe": vision_exe, "mmproj": mmproj, "model": shard1,
+        "gpu": False, "max_tokens": 1024, "threads": min(16, os.cpu_count() or 8),
+    }
 def publish(path, obj):
     # Write beside the target, then rename: a crash never leaves a half-written config.
     path = Path(path)
@@ -396,7 +442,7 @@ if [ "$UPDATE" -eq 1 ]; then
   # The old instance holds the port and the VRAM: stop it (identity-checked) before starting the new one.
   stop_instance
   VRAM_FREE_MIB="$(nvidia-smi -i 0 --query-gpu=memory.free --format=csv,noheader,nounits)"
-  [ "${VRAM_FREE_MIB:-0}" -ge 11264 ] || die "GPU 0 has only ${VRAM_FREE_MIB:-0} MiB free after stopping; serving needs about 11264 MiB."
+  [ "${VRAM_FREE_MIB:-0}" -ge "$VRAM_NEED_MIB" ] || die "GPU 0 has only ${VRAM_FREE_MIB:-0} MiB free after stopping; serving needs about ${VRAM_NEED_MIB} MiB."
   SERVE=1
 fi
 
