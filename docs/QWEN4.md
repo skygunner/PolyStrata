@@ -98,15 +98,18 @@ from the unsplit shard by accident.
 ## Quick start
 
 **One command, on a fresh clone:** `./qwen4-run.sh` checks the machine, builds the engine if needed, prepares the four
-artifacts idempotently, writes the run config and starts the server. Use `./qwen4-run.sh --download` if the Unsloth
-files are not on disk yet (about 32 GiB to download), or `--check` to run only the preflight. Details and options are
-in the script's `--help`. The four manual steps below are what it runs, and are still the reference for debugging.
+artifacts idempotently, writes the run config and starts the server. It is now a thin shell over `./setup.sh --family
+qwen4-strata`; the install/build/update logic lives in `terminal/setup.py`. Any missing Unsloth file (about 32 GiB) is
+fetched automatically, so the old `--download` flag is a no-op (still accepted). `--check` runs setup's PC fit check.
+Details and options are in the script's `--help`. The four manual steps below are what it runs, and are still the
+reference for debugging.
 
-The preflight runs before anything is downloaded or built: GPU 0's **free** VRAM (other workloads may already hold
-some), a bindable serving port, system RAM, and free disk on the filesystems that would hold the model and the pack.
-`--check` runs exactly these checks and changes nothing — no directories, no venv, no config. The Python environment
-installs the full `terminal/requirements.txt` (the conversion tools need `regex` and `jinja2`, not just `numpy`), and
-the engine build targets the detected compute capability (`QWEN4_CUDA_ARCH` overrides it).
+The install preflight runs before anything is downloaded or built: GPU 0's **free** VRAM (other workloads may already hold
+some), a bindable serving port, system RAM, and free disk on the filesystems that would hold the model and the pack. It
+refuses before any work when a check fails. `--check` is setup's general PC check (which models fit this RAM/VRAM), not
+this route's preflight. The Python environment installs the full `terminal/requirements.txt` (the conversion tools need
+`regex` and `jinja2`, not just `numpy`), and the engine build targets the detected compute capability (`QWEN4_CUDA_ARCH`
+overrides it).
 
 Artifacts are reused only when they are **complete**: the pack needs `native_experts.txt`, its completion marker,
 which `iq_pack.py` publishes last, after every selected expert artifact; the MTP runtime needs `complete.json`, a
@@ -205,36 +208,38 @@ cd terminal
 .venv/bin/python -m serve.server --engine strata --config qwen4-mtp-q5.json --host 127.0.0.1 --port 8080
 ```
 
-The startup log should show `native Q5_K/Q5_K`. The standard `qwen4-run.sh` launcher regenerates its own Q8 config.
+The startup log should show `native Q5_K/Q5_K`. The installer's own config defaults to the Q8 drafter (`--mtp-quant q8`);
+`--mtp-quant q5` is a different route that converts the Q5_K_M sidecar, not this single-source `mtp-rt-q5`.
 
 **1. This branch, with the new code already in place: `--build-only`.** No git sync is involved, so the branch needs no
-upstream and tracked local changes are left alone. Name your directories explicitly:
+upstream and tracked local changes are left alone. `QWEN4_MODEL_DIR` names the model root (it maps to `--models-dir`);
+the pack location is fixed by the family (`<data>/packs/qwen4-35b-<model>-trunk40`), so the old `QWEN4_PACK_DIR` is no
+longer used:
 
 ```sh
-QWEN4_MODEL_DIR=/path/to/models/Qwen4-35B-A3B-GGUF \
-QWEN4_PACK_DIR=/path/to/packs/qwen4-35b-ud-iq4_xs-trunk40 \
-    ./qwen4-run.sh --build-only
+QWEN4_MODEL_DIR=/path/to/models/Qwen4-35B-A3B-GGUF ./qwen4-run.sh --build-only
 ```
 
-It prepares whatever is missing and exits without starting a server. With a complete engine, trunk view, pack and
-profile, the only work left is reconverting the old `mtp-rt`. **This entry also writes the run config and fills missing
-defaults into the sibling `*.shared-settings.json`** (your existing keys are kept). If you want your run config
-untouched, use entry 3 instead.
+It prepares whatever is missing and exits without starting a server (`--no-start`). With a complete engine, trunk view,
+pack and profile, the only work left is reconverting the old `mtp-rt`. **This entry also writes the run config, carrying
+over the keys you added by hand** (`carry_user_args` / `carry_over`) and keeping the earlier file as `*.json.bak`. If you
+want your run config untouched, use entry 3 instead.
 
-**2. A clean checkout that tracks your own remote: `--update`.** It fast-forwards this branch to its configured upstream
-and then **hands the rest of the run to the target commit's runner**, so the artifacts are judged by the new completion
-rules rather than the ones the old copy computed before the merge. The handoff is one `exec`: no second fetch, no
-recursion, and exactly one start/restart question. `n`, EOF or anything but an explicit `y` leaves the service alone.
-`--check` never syncs. A detached HEAD, a branch with no upstream, tracked local changes, or a history that cannot
-fast-forward are each refused with their own message; nothing is stashed and no branch is switched.
+**2. A clean checkout that tracks your own remote: `--update`.** setup's `update_pull` fast-forwards this branch
+(`git pull --ff-only`) and then **re-execs the target commit's `setup.py`** (`PULLED_ENV`), so the artifacts are judged by
+the new completion rules rather than the ones the old copy computed before the merge. For this route `update_qwen4_strata`
+rebuilds the engine and re-judges the four-step artifacts, reconverting a stale pack / MTP runtime; it does not rewrite
+your config or refresh the shared draft subset (H1/H2/H3). It does **not** start the server — setup says to start it when
+you want. A detached HEAD, a branch with no upstream, tracked local changes, or a history that cannot fast-forward are
+each refused; nothing is stashed and no branch is switched.
 
 ```sh
 ./qwen4-run.sh --update
 ```
 
-**A published old script cannot be fixed retroactively by a new commit.** If your checkout's `qwen4-run.sh` predates the
-handoff, an `--update` that fast-forwards across this change keeps the old copy's verdict for that run. The reliable way
-across this version is two steps — fast-forward the checkout yourself, then let the new runner prepare the files:
+**Crossing the thin-shell change.** `--update` now hands the run to the target commit's `setup.py` (via `update_pull`'s
+re-exec), so a fast-forward across this change re-judges the artifacts with the new rules in the same run. If you prefer
+to do it by hand, or your checkout's old `qwen4-run.sh` predates the thin shell, fast-forward yourself and then prepare:
 
 ```sh
 git fetch <your-remote> && git merge --ff-only <your-remote>/<your-branch>
@@ -711,10 +716,11 @@ count in `qsa_prompt_attn_parity.cpp` (a NaN fails every later comparison silent
 
 ## TODO
 
-- **setup menu integration.** Preparing this model still means running the four commands above (or `qwen4-run.sh`); it
-  is not an option in the installer yet. The work is a setup entry that knows the trunk view is required — a normal
-  family entry would offer the published shard 1 and fail — plus pack size, RAM and disk guidance. Serving was done
-  first deliberately; this is a separate, contained piece.
+- **setup menu integration — done (phase 3).** `./setup.sh --family qwen4-strata` now prepares this model: it knows the
+  trunk view is required (a normal family entry would offer the published shard 1 and fail), builds the q4_lite engine for
+  the detected card, runs the four-step artifact chain, and writes the run config with `carry_user_args` persistence plus
+  pack size, RAM and disk guidance. `--mtp-quant q5|q8` picks the drafter sidecar; UD-IQ4_XS and UD-Q5_K_M both install.
+  `qwen4-run.sh` is now a thin shell over that entry, keeping only `--stop` native (it must target this checkout's server).
 - **QSA at 16:2 in production.** The G=8 reduction tree and `px_head` permutation are done and parity-gated (above),
   but the kernel is still SM60-gated. Enabling it for sm_86 prefill is its own measurement, not a flag flip.
 - **`--spec-min-p`.** Still `0.0`: the sweep's differences sit inside this box's run-to-run spread and need repeats per
@@ -723,6 +729,8 @@ count in `qsa_prompt_attn_parity.cpp` (a NaN fails every later comparison silent
   not implemented: the conversion chain takes the Q8_0 sidecar or the original first shard (Q5_K experts), and neither
   an IQ4_NL sidecar nor the Qwen4 MTP HF weights exist on the tested box, so nothing here measures it. `--mtp-q4` is a different thing (Q4_0 copies of the Q8_0 projections)
   and costs VRAM here rather than saving it (above).
-- **Vision is not wired.** The model directory ships `mmproj-F16.gguf`; this adaptation is text-only.
+- **Vision — wired by the installer (phase 3).** `./setup.sh --family qwen4-strata` builds the CPU picture reader
+  (`strata-vision`) and uses the shipped `mmproj-F16.gguf`; on an 11 GB card the encoder stays on the CPU so the engine
+  keeps the whole card. The earlier text-only state was before the installer carried the vision step.
 - **Concurrency and other cards are unmeasured.** All numbers are one request at a time on one RTX 3080 Ti. Multi-slot
   batching, AMD/Intel paths and cards with more VRAM need their own measurements before any claim is made.

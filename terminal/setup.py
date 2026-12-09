@@ -9618,7 +9618,15 @@ def update_install(have: list, a) -> int:
     mtp_done: set = set()
     poly_missed: set = set()
     for cfg_path in have:
-        cfg = upgrade_config(cfg_path, json.loads(cfg_path.read_text(encoding="utf-8-sig")))
+        raw = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+        if qwen4_strata_config(raw):
+            # H1/H2/H3: our schema-2 MTP runtime keeps its own draft subset and --prefill auto; the generic
+            # upgrade_config / refresh_shared_draft_vocab must not touch it.  Re-judge the artifacts by the current
+            # rules and rebuild the engine instead (no config rewrite, no start, user args preserved).
+            update_qwen4_strata(raw, cfg_path, a)
+            ok(f"{raw.get('model_name', cfg_path.stem)}: up to date")
+            continue
+        cfg = upgrade_config(cfg_path, raw)
         if poly_config(cfg):
             update_poly_engine(cfg, cfg_path=cfg_path, rebuild=bool(a.build), missed=poly_missed)
             poly_tail_skip(cfg, cfg_path)
@@ -9691,6 +9699,7 @@ def _start(cfg_path: Path, port: int | None, gpu: int | list | None = None, open
     if missing:
         fail(f"{cfg_path.name} refers to missing files: {missing[0]}", "run it again with --setup to repair")
     glm = poly_config(cfg)                              # a model of strata-poly: its own engine (engine-poly/)
+    own_engine = glm or qwen4_strata_config(cfg)        # our build-q4lite route also has its own engine: skip the standard-engine checks (ensure_engine_for / CUDA12 downgrade / offer_together)
     if glm:
         if isinstance(gpu, list):                      # update_poly_engine() wants code for these cards
             cfg["gpu"] = gpu
@@ -9717,7 +9726,7 @@ def _start(cfg_path: Path, port: int | None, gpu: int | list | None = None, open
             "api key" if k == "api_key" else ("the browser opens" if v else "no browser") if k == "open_browser"
             else f"{k.replace('_', ' ')} {v}" for k, v in keep.items()))
     cfg_path.touch()                                     # the most recently used model
-    if "--mtp" in cfg["args"][:-1] and not own_path_config(cfg):
+    if "--mtp" in cfg["args"][:-1] and not own_path_config(cfg) and not qwen4_strata_config(cfg):
         refresh_draft_vocab(Path(cfg["args"][cfg["args"].index("--mtp") + 1]), cfg.get("draft_vocab", "cjk"))
         from strata_control import drafting
         refresh_dflash2_vocab(drafting.data_dir_of(cfg["args"]), cfg.get("draft_vocab", "cjk"))
@@ -9771,7 +9780,7 @@ def _start(cfg_path: Path, port: int | None, gpu: int | list | None = None, open
     elif gpu is not None:                              # --gpu N: this start only, on that card
         check_gpus([gpu], found)
         cmd += ["--gpu", str(gpu)]
-    elif not glm:
+    elif not own_engine:
         cfg = offer_together(cfg_path, cfg, yes)
     use = gpu if gpu is not None else cfg.get("gpu")
     # #364 #384: a resident low-RAM config on several GPUs; #498: a UD-Q4_K_XL config with its RAM budget (by hand)
@@ -9782,14 +9791,14 @@ def _start(cfg_path: Path, port: int | None, gpu: int | list | None = None, open
     elif isinstance(use, list):
         check_gpus(use, found, "(chosen for this model) ", yes=True, named=True)
         byid = {g["index"]: g for g in found}
-        if not glm:
+        if not own_engine:
             cfg = ensure_engine_for([byid[i] for i in use], cfg_path, cfg, yes)
         ok("GPUs: " + " + ".join(gpu_name(byid[i]) for i in use) + f" together (layers split {cfg.get('layer_split') or 'auto'})")
     elif found:
         g = next((x for x in found if x["index"] == use), None) if use is not None else max(
             found, key=lambda x: (round(x["vram_gb"]), -x["index"]))
         if g is not None:
-            if not glm:
+            if not own_engine:
                 cfg = ensure_engine_for([g], cfg_path, cfg, yes)
             ok("GPU: " + gpu_name(g))
     browser = open_browser and cfg.get("open_browser") is True        # only after --browser (#609; no chat page to open)
@@ -10449,6 +10458,18 @@ def resolve_rope(ctx: int, scaling, scale, trained: int = 262144):
 def poly_config(cfg: dict) -> bool:
     """A run config of strata-poly, under this name or the one it had."""
     return Path(str(cfg.get("exe", ""))).name in (POLY_EXE, OLD_POLY_EXE)
+
+
+def qwen4_strata_config(cfg: dict) -> bool:
+    """A run config of our Qwen4-35B-A3B route on the Strata project's engine (build-q4lite), kept beside strata-poly's.
+    The installer marks it with "engine": "qwen4-strata"; a config the earlier qwen4-run.sh launcher wrote (no such key)
+    is recognised by its engine binary living in build-q4lite/.  strata-poly's exe is strata-poly (engine-poly/), the
+    standard strata engine's is engine/ or engine-cuda12/: neither matches, so this never claims another route's config.
+    Used to keep the generic draft-subset refresh and the prefill upgrade away from our schema-2 MTP runtime (H1/H2/H3)."""
+    if cfg.get("engine") == "qwen4-strata":
+        return True
+    exe = Path(str(cfg.get("exe", "")))
+    return exe.name == EXE and exe.parent.name == "build-q4lite"
 
 
 # The estimates below take a size's entry: what MODELS, or a family's own "models", says of it (family_models()).
@@ -13051,26 +13072,341 @@ def qwen4_wddm_reserve_floor_mib(vram_gb: float) -> int | None:
     return None
 
 
-def install_qwen4_strata(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, adopted):
-    """The Qwen4-35B-A3B route on the Strata project's engine: our own implementation, kept beside the upstream strata-poly one.
+def qwen4_strata_sidecar(quant: str) -> str:
+    """The MTP sidecar file a --mtp-quant choice converts from (q8 = the de-duplicated schema-2 runtime's source)."""
+    return {"q8": "mtp-Qwen4-35B-A3B-Q8_0.gguf", "q5": "mtp-Qwen4-35B-A3B-Q5_K_M.gguf"}[quant]
 
-    Phase 2 delegates to the proven qwen4-run.sh launcher (repo root): it builds the sm_75 engine, prepares the
-    four-step artifacts (trunk40 view, iq_pack --compat-bf16, expert profile, MTP sidecar), writes the strata config
-    and serves in the foreground (Ctrl-C stops), exactly like setup's own start().  qwen4-run.sh fixes UD-IQ4_XS /
-    port 8080 / the verified SM75 arg set today; full setup-arg passthrough (port/host/context/vision/kv/--mtp-quant)
-    and Q5_K_M install-through-setup are phase 3 (interation-plan.md §7.5 A, §8).  ~/PolyStrata-data is untouched.
-    """
+
+def qwen4_strata_pack_complete(pack: Path) -> bool:
+    """The launcher's pack_complete(): every file iq_pack.py leaves, native_experts.txt being the completion marker."""
+    return all((pack / f).is_file() for f in
+               ("index.txt", "dense.bin", "conversions.json", "native_experts.txt",
+                "tokenizer/vocab.json", "tokenizer/chat_template.jinja"))
+
+
+def qwen4_strata_mtp_complete(pack: Path, sidecar: Path) -> bool:
+    """The launcher's mtp_complete(): a schema-2 runtime whose completion record binds THIS sidecar (name+size), carries
+    the indexer marker and trunk_vocab true (a schema-1 runtime keeps ~1 GiB of trunk embedding/head the engine never
+    reads), and whose four artifact sizes match.  Explicit checks, not assert: PYTHONOPTIMIZE=1 strips asserts.  Switching
+    --mtp-quant changes the sidecar's name+size, so the record no longer matches and the runtime is reconverted."""
+    rt = pack / "mtp-rt"
+    if not sidecar.is_file():
+        return False
+    try:
+        m = json.loads((rt / "complete.json").read_text(encoding="utf-8"))
+        checks = [m.get("schema") == 2,
+                  m.get("source", {}).get("name") == sidecar.name,
+                  m.get("source", {}).get("size") == sidecar.stat().st_size,
+                  "indexer" in m,
+                  m.get("trunk_vocab") is True]
+        checks += [m.get("artifacts", {}).get(n) == (rt / n).stat().st_size
+                   for n in ("dense.bin", "dense.txt", "experts.bin", "experts.txt")]
+        return all(checks)
+    except (OSError, ValueError, AttributeError, TypeError):
+        return False
+
+
+def qwen4_strata_build_engine(repo: Path, arch_base: str, rebuild: bool) -> Path:
+    """Build the q4_lite engine for this card (the launcher's CC routing): CUDA_ARCH=<cc>-real;<cc>-virtual,
+    QWEN4_CUDA_ARCH overrides; a cached build with no image for the detected arch is rebuilt, so moving the checkout
+    between cards just works.  gcc-14/g++-14, Ninja, geometry q4_lite + native/Q6K experts."""
+    bdir = repo / "build-q4lite"
+    eng = bdir / "strata"
+    cuda_arch = os.environ.get("QWEN4_CUDA_ARCH") or f"{arch_base}-real;{arch_base}-virtual"
+    cache = bdir / "CMakeCache.txt"
+    if not rebuild and os.access(eng, os.X_OK) and cache.is_file():
+        cached = next((ln.split("=", 1)[1] for ln in cache.read_text(encoding="utf-8", errors="replace").splitlines()
+                       if ln.startswith("CMAKE_CUDA_ARCHITECTURES:")), "")
+        probe = f";{cached};"
+        if f";{arch_base}-real;" in probe or f";{arch_base}-virtual;" in probe or f";{arch_base};" in probe:
+            return eng
+        say(f"  note: cached build '{cached}' has no sm_{arch_base} image; rebuilding for this card.")
+    say("  Building the engine (geometry q4_lite)")
+    run(["cmake", "-G", "Ninja", "-S", str(repo / "engine"), "-B", str(bdir), "-DCMAKE_BUILD_TYPE=Release",
+         "-DSTRATA_ENABLE_CUDA=ON", "-DSTRATA_BUILD_TESTS=OFF", "-DSTRATA_GEOMETRY=q4_lite",
+         "-DSTRATA_NATIVE_EXPERTS=ON", "-DSTRATA_Q6K_EXPERTS=ON", f"-DCMAKE_CUDA_ARCHITECTURES={cuda_arch}",
+         "-DCMAKE_C_COMPILER=gcc-14", "-DCMAKE_CXX_COMPILER=g++-14", "-DCMAKE_CUDA_HOST_COMPILER=g++-14"])
+    run(["cmake", "--build", str(bdir), "--target", "strata", f"-j{os.cpu_count() or 4}"])
+    return eng
+
+
+def qwen4_strata_build_vision(repo: Path, rebuild: bool) -> Path | None:
+    """The CPU picture reader (strata-vision), its own project built without CUDA so the encoder leaves the whole card
+    to the engine.  Idempotent; a failure is not fatal (the config only adds vision when the binary exists)."""
+    vexe = repo / "build-vision" / "bin" / "strata-vision"
+    if not rebuild and os.access(vexe, os.X_OK):
+        return vexe
+    say("  Building the CPU vision encoder (strata-vision)")
+    r = run(["cmake", "-G", "Ninja", "-S", str(repo / "terminal" / "tools" / "vision"), "-B", str(repo / "build-vision"),
+             "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_C_COMPILER=gcc-14", "-DCMAKE_CXX_COMPILER=g++-14"], check=False)
+    if r.returncode == 0:
+        r = run(["cmake", "--build", str(repo / "build-vision"), "--target", "strata-vision",
+                 f"-j{os.cpu_count() or 4}"], check=False)
+    if r.returncode != 0 or not vexe.is_file():
+        warn("strata-vision build failed; continuing without the picture reader (text only).")
+        return None
+    return vexe
+
+
+def qwen4_strata_artifacts(repo: Path, model_dir: Path, pack: Path, model: str, sidecar: Path, py: str) -> Path:
+    """The launcher's four-step chain, each step skipped when its output is already complete: the 40-layer trunk view
+    (quantized bytes copied, not requantized), the native pack (iq_pack --compat-bf16), the even expert profile
+    (40 layers x 256 experts), and the schema-2 MTP drafter runtime.  Returns the trunk view's path."""
+    tools = repo / "terminal" / "tools"
+    trunk = model_dir / "trunk40" / f"Qwen4-35B-A3B-{model}-trunk40.gguf"
+    shard1 = model_dir / model / f"Qwen4-35B-A3B-{model}-00001-of-00002.gguf"
+    if not trunk.is_file():
+        say("  1/4 Writing the 40-layer trunk view (quantized bytes are copied, not requantized)")
+        run([py, str(tools / "qwen4_split_gguf.py"), "--gguf", str(shard1), "--out", str(trunk)])
+    if not qwen4_strata_pack_complete(pack):
+        say("  2/4 Building the native pack")
+        run([py, str(tools / "iq_pack.py"), "--gguf", str(trunk), "--out", str(pack), "--compat-bf16"])
+        if not qwen4_strata_pack_complete(pack):
+            fail(f"iq_pack.py did not leave a complete pack in {pack} (native_experts.txt is the completion marker)")
+    if not (pack / "expert-profile.bin").is_file():
+        say("  3/4 Writing the even expert profile (40 layers x 256 experts)")
+        run([py, str(tools / "make_profile.py"), "--no-base", "--n-layer", "40", "--n-expert", "256",
+             "--out", str(pack / "expert-profile.bin")])
+        if not (pack / "expert-profile.bin").is_file():
+            fail(f"make_profile.py did not write {pack / 'expert-profile.bin'}")
+    if not qwen4_strata_mtp_complete(pack, sidecar):
+        say("  4/4 Turning the MTP sidecar into a drafter runtime")
+        run([py, str(tools / "mtp_qwen4_rt.py"), "--gguf", str(sidecar), "--out", str(pack / "mtp-rt")])
+        if not qwen4_strata_mtp_complete(pack, sidecar):
+            fail(f"mtp_qwen4_rt.py did not leave a complete drafter runtime in {pack / 'mtp-rt'} "
+                 "(complete.json is the completion record)")
+    return trunk
+
+
+def update_qwen4_strata(cfg: dict, cfg_path: Path, a) -> None:
+    """--update for our route (H1/H2/H3): rebuild the engine for this card and re-judge the four-step artifacts by the
+    current rules, reconverting a stale pack / MTP runtime.  No config rewrite, no generic draft-subset refresh, no
+    start: the user's args and the schema-2 runtime's own draft_vocab.bin are left exactly as they are.  The engine is
+    always rebuilt (the old launcher's REBUILD=1 on --update): after a fast-forward that changes engine source, a cached
+    build with a matching arch would otherwise be reused stale."""
+    repo = ROOT.parent
+    args = cfg.get("args") or []
+    pack = Path(flag_value(args, "--pack") or "")
+    native = Path(flag_value(args, "--native") or "")
+    if not pack.is_dir() or not native.is_file():
+        warn(f"{cfg_path.name}: its pack or trunk view is missing; run ./setup.sh --setup --family qwen4-strata to repair")
+        return
+    model_dir = native.parent.parent                       # trunk40/ -> the model folder
+    model = native.name[len("Qwen4-35B-A3B-"):-len("-trunk40.gguf")]
+    sidecar = model_dir / "MTP" / qwen4_strata_sidecar(cfg.get("mtp_quant") or "q8")
+    g = next((x for x in gpus() if x["index"] == cfg.get("gpu", 0)), None)
+    arch = str((g or {}).get("arch") or "75").replace(".", "")
+    qwen4_strata_build_engine(repo, arch, True)
+    if sidecar.is_file():
+        qwen4_strata_artifacts(repo, model_dir, pack, model, sidecar, sys.executable)
+    else:
+        warn(f"{cfg_path.name}: MTP sidecar {sidecar.name} is missing; the drafter runtime was left as it is")
+
+
+def install_qwen4_strata(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, adopted):
+    """The Qwen4-35B-A3B route on the Strata project's engine: our own implementation, kept beside upstream strata-poly.
+
+    Phase 3: the proven qwen4-run.sh logic lives here - CC routing and the VRAM floor, the four-step artifact chain
+    (trunk40 view, iq_pack --compat-bf16, expert profile, schema-2 MTP runtime), the strata config and the start.
+    Setup args pass through (port/host/context/vision/kv/--mtp-quant); UD-IQ4_XS and UD-Q5_K_M both install; and
+    write_setup_config carries the user's hand edits (carry_user_args / carry_over).  ~/PolyStrata-data is reused,
+    never moved.  Single NVIDIA card only (the SM75 11 GB path); the engine is CUDA, so AMD is refused."""
     fam = QWEN4_STRATA_FAMILIES[family]
+    title = fam["title"]
+    if hip:
+        fail(f"{title} on the Strata project's engine runs on NVIDIA cards only: its engine is CUDA (no AMD kernels)",
+             "use an NVIDIA card, or a strata-poly model on AMD (e.g. --family qwen36)")
+    if multi:
+        fail(f"{title} on the Strata project's engine runs on one card", "drop --gpus: this route is single-GPU (the SM75 11 GB path)")
     model = (a.model or "UD-IQ4_XS").upper()
-    if model != "UD-IQ4_XS":
-        fail(f"{fam['title']} {model}: installing this size through setup.sh arrives in phase 3",
-             "the proven launcher handles UD-IQ4_XS today: --family qwen4-strata --model UD-IQ4_XS (or ./qwen4-run.sh)")
-    launcher = ROOT.parent / "qwen4-run.sh"
-    if not launcher.is_file():
-        fail(f"{fam['title']} needs the qwen4-run.sh launcher beside the terminal/ directory",
-             f"expected it at {launcher}")
-    say(f"  {fam['title']} {model}: delegating to qwen4-run.sh (the proven launcher for the Strata project's engine)")
-    return subprocess.call(["bash", str(launcher)])
+    if model not in fam["models"]:
+        fail(f"{title} has no {model} model file", "choose one of: " + ", ".join(fam["models"]))
+    md = fam["models"][model]
+    repo = ROOT.parent
+    model_dir = Path(a.models_dir) / "Qwen4-35B-A3B-GGUF"
+    pack_name = f"qwen4-35b-{model.lower()}-trunk40"
+    pack = find_in([data, *elsewhere], f"packs/{pack_name}") or data / "packs" / pack_name
+    tag = f"{fam['tag']}{model.lower()}"
+    cfg_path = ROOT / f"strata-{tag}.json"
+    earlier = adopted if adopted is not None and adopted.name == cfg_path.name else None
+    prev = {}
+    for p in (cfg_path, earlier):
+        if p is not None and p.is_file():
+            try:
+                prev = json.loads(p.read_text(encoding="utf-8-sig"))
+            except (OSError, ValueError):
+                prev = {}
+            break
+    prev_args = prev.get("args") or []
+    mtp_quant = getattr(a, "mtp_quant", None) or prev.get("mtp_quant") or "q8"
+    sidecar = model_dir / "MTP" / qwen4_strata_sidecar(mtp_quant)
+
+    # CC routing + the VRAM floor (the launcher's preflight): what matters is FREE memory, and an 11 GB Turing cannot
+    # offer its whole 11264 MiB free (the display holds ~180), so the floor scales to the card, capped at the tested 11264.
+    arch_base = str(gpu.get("arch") or "").replace(".", "")
+    if not arch_base.isdigit():
+        fail(f"{title} needs the card's compute capability (nvidia-smi compute_cap); got {gpu.get('arch')!r}")
+    idx = gpu.get("index", 0)
+    total_mib = int(float(gpu.get("vram_gb") or 0) * 1024)
+    free_mib = 0
+    try:
+        q = out(["nvidia-smi", "-i", str(idx), "--query-gpu=memory.total,memory.free", "--format=csv,noheader,nounits"])
+        total_mib, free_mib = (int(x.strip()) for x in q.strip().split(","))
+    except (ValueError, OSError):
+        pass
+    vram_need = min(total_mib - 768, 11264)
+    low_vram = arch_base == "75" or total_mib < 12288
+    serving = not a.no_start
+    if serving and free_mib < vram_need:
+        fail(f"GPU {idx} has only {free_mib} MiB free; serving needs about {vram_need} MiB free on this {total_mib} MiB card",
+             "free the GPU or use a bigger card (--expert-cache auto sizes to what is actually free)")
+    if ram < 30:
+        fail(f"System RAM is {ram:.0f} GB; 32 GB or more is required for {title} on the Strata project's engine")
+    host = a.host or prev.get("host") or "127.0.0.1"
+    port = port or prev.get("port") or 8080
+    if serving:
+        import socket
+        try:
+            with socket.socket() as s:
+                s.bind((host, int(port)))
+        except OSError:
+            fail(f"cannot bind {host}:{port} - the port is already in use (or the host is not local)", "pick another --port")
+    trunk = model_dir / "trunk40" / f"Qwen4-35B-A3B-{model}-trunk40.gguf"
+    if (not trunk.is_file() or not qwen4_strata_pack_complete(pack)) and free_gb(model_dir) < 60:
+        fail(f"only {free_gb(model_dir):.0f} GB free under {model_dir}; about 60 GB is needed for the first run",
+             "use --data-dir / --models-dir on a bigger drive")
+
+    say()
+    say(f"  {title} - {fam['by']}: {fam['about']}")
+    ok(f"model: {title} {model}")
+    say(f"  Its license: {fam['license']}")
+    ok(f"GPU {idx}: {gpu.get('name')} ({total_mib} MiB, {free_mib} MiB free, sm_{arch_base})")
+    ok(f"MTP sidecar: {sidecar.name} (--mtp-quant {mtp_quant})")
+    if ram < md["ram_gb"]:
+        warn(f"{model} wants about {md['ram_gb']} GB of RAM; this PC has {ram:.0f} GB: the OS may page and it may run slowly")
+
+    step(3, "Python packages")
+    pip_install(requirement_lines() if REQUIREMENTS.exists() else PY_PACKAGES,
+                "numpy, jinja2, regex, pyyaml, tqdm, requests, cmake, ninja, pillow, psutil")
+
+    step(4, "the Strata project's engine (geometry q4_lite)")
+    eng = qwen4_strata_build_engine(repo, arch_base, bool(a.build))
+    ok(f"engine: {eng}")
+
+    # images: the CPU picture reader is the wired one on this route (a resident GPU encoder halves prompt speed on 11 GB).
+    vision = "none"
+    if fam.get("vision"):
+        auto = "cpu" if low_vram else "none"
+        if a.vision:
+            vision = {"yes": auto, "no": "none", "none": "none"}.get(a.vision, a.vision)
+        elif a.yes:
+            vision = auto
+        else:
+            vision = auto if ask("Do you want images (the CPU picture reader)?", ["y", "n"],
+                                 "y" if auto == "cpu" else "n", a.yes) == "y" else "none"
+        if vision == "gpu":
+            warn(f"{title} on the Strata project's engine uses the CPU picture reader; --vision gpu falls back to cpu")
+            vision = "cpu"
+    vexe = qwen4_strata_build_vision(repo, bool(a.build)) if vision == "cpu" else None
+    if vision == "cpu" and vexe is None:
+        vision = "none"
+    mmproj = None
+    if vision == "cpu":
+        mmproj = model_dir / "mmproj-F16.gguf"
+        if not mmproj.is_file():
+            mmproj = model_dir / "mmproj-BF16.gguf"
+            if not mmproj.is_file():
+                download(hf(QWEN4_REPO) + "mmproj-BF16.gguf", mmproj, "vision encoder")
+                verify_sha256(mmproj, *QWEN4_FILES["mmproj-BF16.gguf"])
+        if not mmproj.is_file():
+            warn("no picture projector (mmproj) found; images off")
+            vision, vexe = "none", None
+    ok("images: " + {"none": "off", "cpu": "on (encoder on the CPU)"}[vision])
+
+    step(5, f"downloading {title} {model}")
+    for sub in (model, "MTP", "trunk40"):
+        (model_dir / sub).mkdir(parents=True, exist_ok=True)
+    shards = [model_dir / model / f"Qwen4-35B-A3B-{model}-0000{i}-of-00002.gguf" for i in (1, 2)]
+    for s in shards:
+        if s.exists() and done(s):
+            ok(f"{s.name} already downloaded")
+            continue
+        download(hf(QWEN4_REPO) + f"{model}/" + s.name, s)
+        pin = QWEN4_FILES.get(s.name)
+        if pin:
+            verify_sha256(s, *pin)
+    if not sidecar.is_file():
+        download(hf(QWEN4_REPO) + "MTP/" + sidecar.name, sidecar, "MTP drafter")
+        pin = QWEN4_FILES.get(sidecar.name)
+        if pin:
+            verify_sha256(sidecar, *pin)
+    for s in [*shards, sidecar]:
+        if not s.is_file():
+            fail(f"{s} is missing", f"download it from https://huggingface.co/{QWEN4_REPO} or run setup again")
+    ok("model files present")
+
+    step(6, "preparing the model for the Strata project's engine")
+    pack.mkdir(parents=True, exist_ok=True)
+    trunk = qwen4_strata_artifacts(repo, model_dir, pack, model, sidecar, sys.executable)
+    ok(f"model prepared: {pack}")
+
+    step(7, "writing the run config")
+    ctx = a.context or (int(flag_value(prev_args, "--max-context")) if (flag_value(prev_args, "--max-context") or "").isdigit() else 131072)
+    if not 16 <= ctx <= 1048576:
+        fail(f"--context {ctx}: {title} takes 16 to 1048576 tokens")
+    kv = a.kv or flag_value(prev_args, "--kv")
+    if kv and kv not in ("int8", "q4_0"):
+        warn(f"--kv {kv} is not used with {title} on the Strata project's engine: keeping the card's default")
+        kv = None
+    ok(f"context: {ctx} tokens")
+    args = ["--pack", str(pack), "--native", str(trunk), "--native-dense-gguf", str(trunk),
+            "--ple-gguf", str(shards[1]), "--expert-profile", str(pack / "expert-profile.bin"),
+            "--mtp", str(pack / "mtp-rt"), "--spec", "2", "--prefill", "auto", "--max-context", str(ctx)]
+    env = {}
+    if low_vram:
+        args += ["--kv", kv or "int8", "--kv-resident", "32768", "--expert-cache", "auto", "--vram-reserve-mib", "512"]
+        env["STRATA_SM75_PERF"] = "1"
+    else:
+        args += ["--kv-grow", "--vram-reserve-mib", "512"]
+        if kv:
+            args += ["--kv", kv]
+    if vision == "cpu" and vexe is not None and mmproj is not None:
+        args.append("--vision")
+    cfg = {"exe": str(eng), "args": args, "cwd": str(repo), "tokenizer": str(pack / "tokenizer"),
+           "model_name": f"{fam['name']}-{model.lower()}", "display_name": f"{title} {model} (strata, MTP)",
+           "engine": "qwen4-strata", "mtp_quant": mtp_quant,
+           "log": str(ROOT / f"strata-{tag}.log"), "port": int(port), "gpu": idx, "host": host}
+    if env:
+        cfg["env"] = env
+    if not prev:                                   # a fresh install's user-facing defaults; a re-run carries the user's own
+        cfg["open_browser"] = False
+        cfg["answer_room"] = True
+        cfg["reasoning_budget_tokens"] = 512
+        if model == "UD-IQ4_XS":                   # the bare qwen4 alias belongs to the default size (D2), not to every tier
+            cfg["aliases"] = ["qwen4", "qwen4-35b", "Qwen4-35B-A3B"]
+    if a.host:
+        cfg["host"] = a.host
+    if a.api_key:
+        cfg["api_key"] = a.api_key
+    if a.browser is not None:
+        cfg["open_browser"] = a.browser
+    if vision == "cpu" and vexe is not None and mmproj is not None:
+        vt = vision_tokens(getattr(a, "vision_tokens", None), "cpu", cfg_path if cfg_path.is_file() else earlier)
+        cfg["vision"] = {"exe": str(vexe), "mmproj": str(mmproj), "model": str(shards[0]),
+                         "gpu": False, "max_tokens": vt, "threads": min(16, os.cpu_count() or 8)}
+    write_setup_config(cfg_path, cfg, earlier, explicit_args(a))
+    script = write_run_script(tag, cfg_path, port, cfg.get("open_browser") is True)
+    ok(f"start script: {script.name}")
+    say()
+    say("All set.")
+    say(f"  API (OpenAI):     http://{host}:{port}/v1   (model name: {cfg['model_name']})")
+    say(f"  API (Anthropic):  http://{host}:{port}/v1/messages")
+    if vision == "cpu":
+        say("  Images:           send them over the API (your app) or in chat.py (/image <path>)")
+    say(f"  Next time:        just run {'START-HERE.bat' if WIN else './setup.sh'} (or {script.name}) - it starts right away")
+    if a.no_start:
+        return 0
+    return start(cfg_path, port)
 
 
 def install_qwen4(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, adopted):
@@ -14115,6 +14451,11 @@ def main() -> int:
                     help="the draft layer (MTP): off starts the model without it, which frees about 1 GB of graphics memory "
                          "for the expert cache and takes less RAM, at the price of speed; it is kept in the run config "
                          "(\"mtp\": false) and a later setup run does not undo it. on: back to the default")
+    ap.add_argument("--mtp-quant", choices=["q5", "q8"],
+                    help="qwen4-strata only: which MTP sidecar the drafter runtime is converted from. q8 (default) = the "
+                         "de-duplicated schema-2 runtime (trunk_vocab true, ~1 GiB less VRAM than schema-1); q5 = the "
+                         "Q5_K_M sidecar. The choice is kept in the run config (\"mtp_quant\") and a later setup run does "
+                         "not undo it; switching reconverts the runtime (its completion record binds the sidecar's name+size)")
     ap.add_argument("--no-draft", action="store_true",
                     help="strata-poly models: start without the draft model or draft block (same as --mtp off; kept as "
                          "\"mtp\": false in the run config until --mtp on)")
