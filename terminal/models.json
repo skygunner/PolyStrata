@@ -1,6 +1,6 @@
 {
-  "qwen4-35b-a3b-ud-iq4_xs": {
-    "display_name": "Qwen4-35B-A3B UD-IQ4_XS (MTP)",
+  "qwen4-35b-a3b_strata-ud-iq4_xs": {
+    "display_name": "Qwen4-35B-A3B UD-IQ4_XS (strata, MTP)",
     "backend": "qwen4exp",
     "params_total": "35B",
     "params_active": "3B",
@@ -10,8 +10,8 @@
     "aliases": ["qwen4", "qwen4-35b", "Qwen4-35B-A3B"],
     "notes": "Strata engine path, geometry q4_lite. Measured on one RTX 3080 Ti 12 GB: 155 tok/s decode with MTP --spec 2, 106 without. Needs the trunk40 view (tools/qwen4_split_gguf.py), not the published shard 1. See docs/QWEN4.md."
   },
-  "qwen4-35b-a3b-ud-q5_k_m": {
-    "display_name": "Qwen4-35B-A3B UD-Q5_K_M (MTP)",
+  "qwen4-35b-a3b_strata-ud-q5_k_m": {
+    "display_name": "Qwen4-35B-A3B UD-Q5_K_M (strata, MTP)",
     "backend": "qwen4exp",
     "params_total": "35B",
     "params_active": "3B",

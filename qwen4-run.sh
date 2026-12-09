@@ -25,8 +25,8 @@ MTP="MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf"
 TRUNK="trunk40/Qwen4-35B-A3B-UD-IQ4_XS-trunk40.gguf"
 ENGINE="$ROOT/build-q4lite/strata"
 VENV="$ROOT/terminal/.venv"
-CONFIG="$ROOT/terminal/strata-qwen4-35b-ud-iq4_xs.json"
-SHARED="$ROOT/terminal/strata-qwen4-35b-ud-iq4_xs.shared-settings.json"
+CONFIG="$ROOT/terminal/strata-qwen4-strata-ud-iq4_xs.json"
+SHARED="$ROOT/terminal/strata-qwen4-strata-ud-iq4_xs.shared-settings.json"
 DOWNLOAD=0; CHECK=0; SERVE=1; REBUILD=0; UPDATE=0; STOP=0; HANDOFF=0
 
 # Only the leading comment block is the help text; printing a fixed line range leaked shell code.
@@ -399,10 +399,10 @@ cfg = {
     "args": args,
     "cwd": str(Path(root)),
     "tokenizer": str(Path(p) / "tokenizer"),
-    "model_name": "qwen4-35b-a3b-ud-iq4_xs",
+    "model_name": "qwen4-35b-a3b_strata-ud-iq4_xs",
     "aliases": ["qwen4", "qwen4-35b", "Qwen4-35B-A3B"],
-    "display_name": "Qwen4-35B-A3B UD-IQ4_XS (MTP)",
-    "log": str(Path(root) / "terminal/strata-qwen4-35b-ud-iq4_xs.log"),
+    "display_name": "Qwen4-35B-A3B UD-IQ4_XS (strata, MTP)",
+    "log": str(Path(root) / "terminal/strata-qwen4-strata-ud-iq4_xs.log"),
     "port": int(port), "gpu": 0, "host": host,
     "open_browser": False, "answer_room": True, "reasoning_budget_tokens": 512,
 }

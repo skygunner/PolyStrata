@@ -23,7 +23,7 @@ SHARD2 = "UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf"
 MTP = "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf"
 TRUNK = "trunk40/Qwen4-35B-A3B-UD-IQ4_XS-trunk40.gguf"
 ARTIFACTS = ("dense.bin", "dense.txt", "experts.bin", "experts.txt")
-CONFIG_NAME = "strata-qwen4-35b-ud-iq4_xs.json"
+CONFIG_NAME = "strata-qwen4-strata-ud-iq4_xs.json"
 
 # The completion rules as published before the trunk-vocab dedup: schema 1, no trunk_vocab marker. A checkout on
 # this version judges a legacy runtime complete, so a fast-forward to stricter rules must re-judge it.
@@ -232,16 +232,16 @@ class LauncherTests(unittest.TestCase):
 
     def test_build_uses_detected_arch_full_requirements_and_merges_settings(self):
         self.prepare_all()
-        put(self.root / "terminal/strata-qwen4-35b-ud-iq4_xs.shared-settings.json",
+        put(self.root / "terminal/strata-qwen4-strata-ud-iq4_xs.shared-settings.json",
             json.dumps({"max_tokens": 123, "custom": "keep"}).encode())
         result = self.run_script("--build-only", FAKE_GPU_CC="9.0", REQUIREMENTS_STATUS=1)
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertIn("90-real;90-virtual", self.cmake_log.read_text())
         self.assertIn("-m pip install -q -r", self.pip_log.read_text())
         self.assertIn("terminal/requirements.txt", self.pip_log.read_text())
-        shared = json.loads((self.root / "terminal/strata-qwen4-35b-ud-iq4_xs.shared-settings.json").read_text())
+        shared = json.loads((self.root / "terminal/strata-qwen4-strata-ud-iq4_xs.shared-settings.json").read_text())
         self.assertEqual(shared, {"max_tokens": 123, "custom": "keep"})
-        cfg = json.loads((self.root / "terminal/strata-qwen4-35b-ud-iq4_xs.json").read_text())
+        cfg = json.loads((self.root / "terminal/strata-qwen4-strata-ud-iq4_xs.json").read_text())
         self.assertEqual(cfg["aliases"], ["qwen4", "qwen4-35b", "Qwen4-35B-A3B"])
         self.assertFalse(list((self.root / "terminal").glob("*.tmp")))
 

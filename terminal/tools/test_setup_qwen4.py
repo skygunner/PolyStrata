@@ -410,7 +410,7 @@ class InstallQwen4OnStrataPoly(unittest.TestCase):
             self.assertEqual(cfg["exe"], str(eng / setup.POLY_EXE))
             self.assertEqual(cfg["arch"], "qwen4exp")
             self.assertNotIn("shape", cfg)
-            self.assertEqual(cfg["model_name"], "qwen4-35b-a3b-ud-q4_k_xl")
+            self.assertEqual(cfg["model_name"], "qwen4-35b-a3b_strata-poly-ud-q4_k_xl")
             self.assertEqual(cfg["drafting"], "dflash2")
             self.assertEqual(drafting.normalize(cfg["drafting"]), "dflash2")
             self.assertIn("--model", cfg["args"])
@@ -619,7 +619,7 @@ class InstallQwen4OnStrataPoly(unittest.TestCase):
             self.assertIn(str(folder / "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf"), cmds[-1])
             cfg = json.loads((t / "strata-qwen4-gsq-iq3_xxs.json").read_text(encoding="utf-8"))
             self.assertEqual(cfg["arch"], "qwen4exp")
-            self.assertEqual(cfg["model_name"], "qwen4-35b-a3b-gsq-rco-iq3_xxs")
+            self.assertEqual(cfg["model_name"], "qwen4-35b-a3b-gsq-rco_strata-poly-iq3_xxs")
             self.assertEqual(cfg["display_name"], "Qwen4-35B-A3B GSQ-RCO IQ3_XXS")
             args = cfg["args"]
             self.assertTrue(args[args.index("--model") + 1].endswith("-IQ3_XXS-00001-of-00002.gguf"))

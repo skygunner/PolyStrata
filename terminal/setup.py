@@ -1473,7 +1473,7 @@ QWEN4_FAMILIES = {
         "engine": "poly",
         "arch": "qwen4exp",
         "tag": "qwen4-",
-        "name": "qwen4-35b-a3b",
+        "name": "qwen4-35b-a3b_strata-poly",
         "about": "35B mixture-of-experts (3B active, 256 experts top-8, 40 layers + PLE n-gram table) on the "
                  "strata-poly engine; fits 16-48 GB PCs with compact thinking and tool calling",
         "license": "Apache 2.0: https://huggingface.co/Qwen/Qwen4-35B-A3B",
@@ -1527,7 +1527,7 @@ QWEN4_FAMILIES = {
         "engine": "poly",
         "arch": "qwen4exp",
         "tag": "qwen4-gsq-",
-        "name": "qwen4-35b-a3b-gsq-rco",
+        "name": "qwen4-35b-a3b-gsq-rco_strata-poly",
         "about": "35B mixture-of-experts (3B active, 40 layers + PLE n-gram table) in ISTA-DASLab's 2-3 bit "
                  "GSQ-RCO builds; one model file plus a 21.8 GB n-gram table shared by every size",
         "license": "Apache 2.0: https://huggingface.co/Qwen/Qwen4-35B-A3B",
@@ -1565,7 +1565,33 @@ QWEN4_FAMILIES = {
     },
 }
 
-# Every model file PolyStrata downloads has a fixed size and SHA-256: (repository, file name) -> (bytes, sha256).  download()
+# Our own Qwen4-35B-A3B route on the Strata project's engine.  A separate table (like QWEN4_FAMILIES) so the pinned
+# FAMILIES / OWN_PATH_FAMILIES membership and menu order stay untouched.  tag "qwen4-strata-" (13) outranks the upstream
+# "qwen4-" (6) in choices_from_config, so an installed strata config is attributed here, not to the poly family.
+# install_qwen4_strata delegates to the proven qwen4-run.sh launcher (build, four-step artifacts, config, start);
+# full setup-arg passthrough and Q5_K_M install-through-setup are phase 3.
+QWEN4_STRATA_FAMILIES = {
+    "qwen4-strata": {
+        "title": "Qwen4-35B-A3B (strata engine)",
+        "by": "Qwen; Dynamic GGUFs by Unsloth",
+        "engine": "strata",
+        "arch": "qwen4exp",
+        "tag": "qwen4-strata-",
+        "name": "qwen4-35b-a3b_strata",
+        "about": "35B mixture-of-experts (3B active, 40 layers + PLE n-gram table) on the Strata project's engine; "
+                 "SM75 11 GB friendly with MTP, int8 KV and CPU vision",
+        "license": "Apache 2.0: https://huggingface.co/Qwen/Qwen4-35B-A3B",
+        "vision": True,
+        "models": {
+            "UD-IQ4_XS": {"about": "~4-bit i-quant/K-quant mix (Unsloth Dynamic); the proven SM75 11 GB strata route",
+                          "download_gb": 32.0, "ram_gb": 32.3},
+            "UD-Q5_K_M": {"about": "5-bit K-quant medium (Unsloth Dynamic); same trunk40 chain as UD-IQ4_XS",
+                          "download_gb": 40.0, "ram_gb": 40},
+        },
+    },
+}
+
+# Every model file PolyStrata downloads has a fixed size and SHA-256:  (repository, file name) -> (bytes, sha256).  download()
 # checks the file against it as soon as it is whole (a wrong file is deleted and setup stops), and stops before the
 # download when the server's size is not the pinned one.  The files are fetched from the commits in HF_REVISIONS.
 REPO_PINS = {
@@ -3095,7 +3121,7 @@ def split_mmap(cfg: dict) -> bool:
 
 def family_models(family: str) -> dict:
     """A family's sizes, each name with what MODELS says of a size.  A family may name its own ("models")."""
-    fam = FAMILIES.get(family) or QWEN4_FAMILIES[family]
+    fam = FAMILIES.get(family) or QWEN4_FAMILIES.get(family) or QWEN4_STRATA_FAMILIES[family]
     return fam["models"] if "models" in fam else \
         {m: d for m, d in MODELS.items() if family in d.get("families", ("qwen", "swift"))}
 
@@ -8858,7 +8884,7 @@ def choices_from_config(cfg_path: Path) -> dict:
     """The setup answers a config was written with (family, size, context, KV, images, projection, network)."""
     cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
     tag = cfg_path.stem[len("strata-"):]
-    special_fams = {**OWN_PATH_FAMILIES, **HY4_FAMILIES, **QWEN4_FAMILIES}
+    special_fams = {**OWN_PATH_FAMILIES, **HY4_FAMILIES, **QWEN4_FAMILIES, **QWEN4_STRATA_FAMILIES}
     all_tagged = [(len(d["tag"]), f) for f, d in {**FAMILIES, **special_fams}.items()
                   if d.get("tag") and tag.startswith(d["tag"])]
     best = max(all_tagged, key=lambda x: x[0])[1] if all_tagged else None
@@ -8871,7 +8897,7 @@ def choices_from_config(cfg_path: Path) -> dict:
         kv = a[a.index("--kv") + 1] if "--kv" in a and a.index("--kv") + 1 < len(a) else None
         vis = cfg.get("vision")
         return {"family": own, "model": size, "context": int(ctx) if ctx and ctx.isdigit() else None,
-                "kv": ("nvfp4" if kv == "fp4" else kv) if own in QWEN4_FAMILIES and kv in ("fp16", "q8_0", "q4_0", "nvfp4", "fp4") else None,
+                "kv": ("nvfp4" if kv == "fp4" else kv) if own in QWEN4_FAMILIES and kv in ("fp16", "q8_0", "q4_0", "nvfp4", "fp4") else (kv if own in QWEN4_STRATA_FAMILIES and kv in ("int8", "q4_0") else None),
                 "vision": ("yes" if "--vision" in a else "none") if d.get("hy4") else (("gpu" if vis.get("gpu") else "cpu") if isinstance(vis, dict) else "none"),
                 "esp": "off", "host": cfg.get("host"), "api_key": cfg.get("api_key"),
                 "port": cfg.get("port"), "gpu": cfg.get("gpu"), "layer_split": cfg.get("layer_split"),
@@ -8903,7 +8929,7 @@ def choices_from_config(cfg_path: Path) -> dict:
 
 def calibration_targets(have: list, model: str | None, family: str | None) -> list:
     """#2036: the installed configs `--calibrate --model X` (and/or --family) means; every config with neither."""
-    skip = set(OWN_PATH_FAMILIES) | set(HY4_FAMILIES) | set(QWEN4_FAMILIES)
+    skip = set(OWN_PATH_FAMILIES) | set(HY4_FAMILIES) | set(QWEN4_FAMILIES) | set(QWEN4_STRATA_FAMILIES)
     if not (model or family):
         return [c for c in have if choices_from_config(c)["family"] not in skip]
     out = []
@@ -13025,6 +13051,28 @@ def qwen4_wddm_reserve_floor_mib(vram_gb: float) -> int | None:
     return None
 
 
+def install_qwen4_strata(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, adopted):
+    """The Qwen4-35B-A3B route on the Strata project's engine: our own implementation, kept beside the upstream strata-poly one.
+
+    Phase 2 delegates to the proven qwen4-run.sh launcher (repo root): it builds the sm_75 engine, prepares the
+    four-step artifacts (trunk40 view, iq_pack --compat-bf16, expert profile, MTP sidecar), writes the strata config
+    and serves in the foreground (Ctrl-C stops), exactly like setup's own start().  qwen4-run.sh fixes UD-IQ4_XS /
+    port 8080 / the verified SM75 arg set today; full setup-arg passthrough (port/host/context/vision/kv/--mtp-quant)
+    and Q5_K_M install-through-setup are phase 3 (interation-plan.md §7.5 A, §8).  ~/PolyStrata-data is untouched.
+    """
+    fam = QWEN4_STRATA_FAMILIES[family]
+    model = (a.model or "UD-IQ4_XS").upper()
+    if model != "UD-IQ4_XS":
+        fail(f"{fam['title']} {model}: installing this size through setup.sh arrives in phase 3",
+             "the proven launcher handles UD-IQ4_XS today: --family qwen4-strata --model UD-IQ4_XS (or ./qwen4-run.sh)")
+    launcher = ROOT.parent / "qwen4-run.sh"
+    if not launcher.is_file():
+        fail(f"{fam['title']} needs the qwen4-run.sh launcher beside the terminal/ directory",
+             f"expected it at {launcher}")
+    say(f"  {fam['title']} {model}: delegating to qwen4-run.sh (the proven launcher for the Strata project's engine)")
+    return subprocess.call(["bash", str(launcher)])
+
+
 def install_qwen4(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, adopted):
     """Steps 2-7 for Qwen4-35B-A3B (--family qwen4) and ISTA-DASLab's GSQ-RCO builds (--family qwen4-gsq) on
     strata-poly: uses the standard strata-poly engine (prebuilt release archive or local --build), pinned 2-shard
@@ -13436,7 +13484,7 @@ def resolve_custom_gguf(path_str: str, check: bool = False) -> tuple[str, str, l
         shape_archs = getattr(sys.modules.get("strata_inspect"), "SHAPE_ARCHS", {})
         title = shape_archs.get(fp.get("shape") or "", "") or PREVIEW_ARCHS.get(fp["arch"], "") or POLY_ARCHS.get(fp["arch"], "")
         fam, models_dict = None, None
-        for table in (FAMILIES, OWN_PATH_FAMILIES, QWEN4_FAMILIES):
+        for table in (FAMILIES, OWN_PATH_FAMILIES, QWEN4_FAMILIES, QWEN4_STRATA_FAMILIES):
             for k, v in table.items():
                 if v.get("title") == title:
                     fam = k
@@ -13449,7 +13497,7 @@ def resolve_custom_gguf(path_str: str, check: bool = False) -> tuple[str, str, l
             fail("cannot install this GGUF with --custom-gguf",
                  "use --inspect to read the full explanation, or give it to --gguf-dir")
         # derive the size from the filename's quant token (e.g. "Q4_K_M" in "...-Q4_K_M.gguf")
-        own_sizes = (FAMILIES.get(fam) or QWEN4_FAMILIES.get(fam) or {}).get("custom_sizes")
+        own_sizes = (FAMILIES.get(fam) or QWEN4_FAMILIES.get(fam) or QWEN4_STRATA_FAMILIES.get(fam) or {}).get("custom_sizes")
         name = files[0].name
         if own_sizes:                                  # a rewritten file's ".loop" before ".gguf": the quant is before it
             name = re.sub(r"\.loop(?=(-\d{5}-of-\d{5})?\.gguf$)", "", name, flags=re.I)
@@ -13903,14 +13951,14 @@ def main() -> int:
     _hy4_ask = _peek("--family") in HY4_FAMILIES or bool(_peek("--model") and model_alias(_peek("--model")) in HY4_FAMILIES["hy4-flash"]["models"])
     if sys.platform == "darwin" and not CONTROL and not _hy4_ask:       # a Mac: metal/setup_mac.py (the Metal engine); the app (Control mode) and Hy4-Flash go on below.
         return mac_setup(sys.argv[1:])                 # (after the retired names above, so a Mac gets the same sentence and exit 2, M1 11-16)
-    if (_peek("--family") and _peek("--family") not in {**FAMILIES, **OWN_PATH_FAMILIES, **HY4_FAMILIES, **QWEN4_FAMILIES}) \
+    if (_peek("--family") and _peek("--family") not in {**FAMILIES, **OWN_PATH_FAMILIES, **HY4_FAMILIES, **QWEN4_FAMILIES, **QWEN4_STRATA_FAMILIES}) \
             or (_peek("--model") and not _peek("--family") and model_alias(_peek("--model")) not in MODELS
-                and not any(model_alias(_peek("--model")) in f["models"] for f in {**OWN_PATH_FAMILIES, **HY4_FAMILIES, **QWEN4_FAMILIES}.values())):
+                and not any(model_alias(_peek("--model")) in f["models"] for f in {**OWN_PATH_FAMILIES, **HY4_FAMILIES, **QWEN4_FAMILIES, **QWEN4_STRATA_FAMILIES}.values())):
         feed_models_setup(_peek("--feed"))             # a name the built-in tables do not know may be a model of the signed feed
         if _peek("--family") in FEED_UNAVAILABLE:
             fail(f"{FEED_UNAVAILABLE[_peek('--family')]['title']} is {FEED_UNAVAILABLE[_peek('--family')]['reason']}")
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--family", choices=list(FAMILIES) + list(PREVIEW_FAMILIES) + list(HY4_FAMILIES) + list(QWEN4_FAMILIES),
+    ap.add_argument("--family", choices=list(FAMILIES) + list(PREVIEW_FAMILIES) + list(HY4_FAMILIES) + list(QWEN4_FAMILIES) + list(QWEN4_STRATA_FAMILIES),
                     help="qwen = Qwen3.8-Flash-Next, swift = Swift 1.5, glm = GLM 5.3 Flash (docs/GLM.md), deepseek = "
                          "DeepSeek V4 Flash, lfm25 = LFM2.5-24B-A2B, flint = Flint 40B-A2.5B, qwen36 = "
                          "Qwen3.6-35B-A3B on strata-poly, groot = Groot 19B-A3B (experimental; docs/models/groot.md), "
@@ -13921,12 +13969,14 @@ def main() -> int:
                          "own engine (UD-Q4_K_XL and up, 32 GB of RAM or more; pictures with --vision, several "
                          "requests at once with --parallel; docs/QWEN36.md), hy4-flash = Tencent Hy4-Flash on "
                          "the Strata project's own engine (SQ-64 / SQ-96 / SQ-128), qwen4 = Qwen4-35B-A3B on "
-                         "strata-poly, qwen4-gsq = the same model in ISTA-DASLab's GSQ-RCO builds (docs/models/qwen4.md)")
+                         "strata-poly, qwen4-gsq = the same model in ISTA-DASLab's GSQ-RCO builds (docs/models/qwen4.md), "
+                         "qwen4-strata = the same model on the Strata project's engine (SM75 11 GB friendly; docs/QWEN4.md)")
     ap.add_argument("--model", type=model_alias, choices=list(dict.fromkeys(
         [*MODELS, *(m for f in FAMILIES.values() for m in f.get("models", {})),
          *(m for f in PREVIEW_FAMILIES.values() for m in f["models"]),
          *(m for f in HY4_FAMILIES.values() for m in f["models"]),
-         *(m for f in QWEN4_FAMILIES.values() for m in f["models"])])))
+         *(m for f in QWEN4_FAMILIES.values() for m in f["models"]),
+         *(m for f in QWEN4_STRATA_FAMILIES.values() for m in f["models"])])))
     ap.add_argument("--context", type=int)
     ap.add_argument("--rope-scaling", choices=["none", "linear", "yarn"],
                     help="the RoPE extension for a context past the model's trained 262144: linear (position "
@@ -14134,8 +14184,8 @@ def main() -> int:
         return 2
     # a strata-poly family's own size (FAMILIES[f]["models"]) is checked by poly_setup, which names the family
     if a.model and a.model not in MODELS and a.family not in PREVIEW_FAMILIES and a.family not in HY4_FAMILIES and \
-            a.family not in QWEN4_FAMILIES and not any(a.model in d.get("models", {}) for d in FAMILIES.values()):
-        ap.error(f"--model {a.model} is a size of " + ", ".join(f"--family {f}" for f, d in {**PREVIEW_FAMILIES, **HY4_FAMILIES, **QWEN4_FAMILIES}.items()
+            a.family not in QWEN4_FAMILIES and a.family not in QWEN4_STRATA_FAMILIES and not any(a.model in d.get("models", {}) for d in FAMILIES.values()):
+        ap.error(f"--model {a.model} is a size of " + ", ".join(f"--family {f}" for f, d in {**PREVIEW_FAMILIES, **HY4_FAMILIES, **QWEN4_FAMILIES, **QWEN4_STRATA_FAMILIES}.items()
                                                               if a.model in d["models"]))
     if a.source:
         os.environ["STRATA_SOURCE"] = a.source
@@ -14159,6 +14209,8 @@ def main() -> int:
             ok_models = OWN_PATH_FAMILIES[_fam]["models"]
         elif _fam in QWEN4_FAMILIES:
             ok_models = QWEN4_FAMILIES[_fam]["models"]
+        elif _fam in QWEN4_STRATA_FAMILIES:
+            ok_models = QWEN4_STRATA_FAMILIES[_fam]["models"]
         elif _fam in FAMILIES and "models" in FAMILIES[_fam]:
             ok_models = FAMILIES[_fam]["models"]
         else:
@@ -14210,7 +14262,7 @@ def main() -> int:
             a.gpus = ",".join(str(i) for i in order)
         else:
             a.gpu = order[0]
-    say("PolyStrata - " + ({**FAMILIES, **OWN_PATH_FAMILIES, **HY4_FAMILIES, **QWEN4_FAMILIES}.get(a.family) or {}).get("title",
+    say("PolyStrata - " + ({**FAMILIES, **OWN_PATH_FAMILIES, **HY4_FAMILIES, **QWEN4_FAMILIES, **QWEN4_STRATA_FAMILIES}.get(a.family) or {}).get("title",
                                                                                   "Qwen3.8-Flash-Next, GLM 5.3 Flash and smaller MoE models")
         + " on a normal PC (a GPU + system RAM + CPU)")
     have = installed_configs()
@@ -14456,7 +14508,7 @@ def main() -> int:
     need = min(d["ram_gb"] for d in MODELS.values() if not d.get("mem_total"))   # Gyro counts VRAM + RAM: not a RAM floor
     low_ok = low_ram_fits("IQ1_M", ram, low_ram_vram(gpu)) and a.low_ram != "off"   # the smallest model, mapped
     # a family of strata-poly has its own estimate of the RAM it wants, by size and card (poly_setup)
-    own_ram = FAMILIES.get(a.family, {}).get("engine") == "poly" or a.family in QWEN4_FAMILIES   # OWN_PATH_FAMILIES / QWEN4_FAMILIES are not in FAMILIES
+    own_ram = FAMILIES.get(a.family, {}).get("engine") == "poly" or a.family in QWEN4_FAMILIES or a.family in QWEN4_STRATA_FAMILIES   # OWN_PATH_FAMILIES / QWEN4_FAMILIES / QWEN4_STRATA_FAMILIES are not in FAMILIES
     if ram < need - 4 and not a.check and not low_ok and not own_ram:
         # every model keeps ALL its experts in RAM (23+ GB); VRAM only holds a copy of the most-used ones, so a
         # bigger GPU does not lower this.  The owner's rule: a stop by default, a risk the user can take (--model
@@ -14523,6 +14575,12 @@ def main() -> int:
             for m, d in fd.get("models", {}).items():
                 any_fits = any_fits or poly_fits(d, ram, gpu["vram_gb"], hip)
                 say(f"  {fd['title']} {m}: {poly_verdict(d, ram, gpu['vram_gb'], hip, bool(fd.get('windows')))}")
+        for f, fd in QWEN4_STRATA_FAMILIES.items():
+            for m, d in fd.get("models", {}).items():
+                s_fits = ram >= d["ram_gb"]
+                any_fits = any_fits or s_fits
+                s_verdict = "fits" if s_fits else f"needs ~{d['ram_gb']} GB of RAM"
+                say(f"  {fd['title']} {m}: {s_verdict} ({d['download_gb']:.1f} GB download)")
         for f, fd in QWEN4_FAMILIES.items():
             for m, d in fd.get("models", {}).items():
                 q4_fits = ram >= d["ram_gb"]
@@ -14564,9 +14622,9 @@ def main() -> int:
         rest = [*(f for f in OWN_PATH_FAMILIES if not OWN_PATH_FAMILIES[f].get("feed")),
                 *(f for f in OWN_PATH_FAMILIES if OWN_PATH_FAMILIES[f].get("feed")), *feed_late,
                 *(f for f in HY4_FAMILIES if hy4_offered(a)),
-                *QWEN4_FAMILIES]
+                *QWEN4_STRATA_FAMILIES, *QWEN4_FAMILIES]
         for j, f in enumerate(rest, len(fams) + 1):    # families with an engine path of their own
-            d = {**FAMILIES, **OWN_PATH_FAMILIES, **HY4_FAMILIES, **QWEN4_FAMILIES}[f]
+            d = {**FAMILIES, **OWN_PATH_FAMILIES, **HY4_FAMILIES, **QWEN4_FAMILIES, **QWEN4_STRATA_FAMILIES}[f]
             say(f"  {j}) {cyan}{d['title']:20s}{reset} {d['by']} - {d['about']}   [new]" + (f"   ({FEED_UNAVAILABLE[f]['reason']})" if f in FEED_UNAVAILABLE else ""))
         for u in FEED_UNAVAILABLE.values():            # a feed model this engine does not run: said, never offered (unless the owner's rule allows it, above)
             if not u.get("allowed"):
@@ -14580,6 +14638,8 @@ def main() -> int:
         return install_own_path(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted)
     if family in HY4_FAMILIES:                         # Hy4-Flash: its own engine program (strata-hy4), its own files, its own steps 2-7
         return install_hy4_flash(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted)
+    if family in QWEN4_STRATA_FAMILIES:                  # Qwen4-35B-A3B: the Strata project's engine (our route)
+        return install_qwen4_strata(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, adopted)
     if family in QWEN4_FAMILIES:                       # Qwen4-35B-A3B: strata-poly engine (native 2-shard GGUF)
         return install_qwen4(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, adopted)
     fam = FAMILIES[family]
